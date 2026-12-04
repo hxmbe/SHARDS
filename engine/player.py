@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import subprocess
 import threading
 import time
@@ -120,6 +121,21 @@ class Resolver:
                     self.ready.pop(next(iter(self.ready)))
 
     def _resolve(self, track: dict) -> dict | None:
+        if track.get("file"):                        # a song on this PC
+            return {"file": track["file"]} if Path(track["file"]).exists() else None
+        if track.get("page"):                        # SoundCloud etc.: play from the site itself
+            try:
+                import yt_dlp
+                with yt_dlp.YoutubeDL({"format": "bestaudio[protocol^=http]/bestaudio/best", "quiet": True,
+                                       "no_warnings": True, "noplaylist": True, "skip_download": True}) as ydl:
+                    info = ydl.extract_info(track["page"], download=False)
+                src = {"url": info["url"], "headers": info.get("http_headers") or {}}
+                if "m3u8" in (info.get("protocol") or ""):
+                    src["hls"] = True
+                return src
+            except Exception as e:
+                self.log.warning("couldn't play %s: %s", track.get("page"), e)
+                return None
         key = track.get("yt") or self.cache.get(track.get("id") or "")
         try:
             with self._ydl() as ydl:
@@ -237,38 +253,6 @@ class Resolver:
             self.log.warning("mix failed for %s: %s", yt_id, e)
             return []
 
-    @staticmethod
-    def list_id_from_link(text: str) -> str | None:
-        """YouTube / YouTube Music playlist or album link (...?list=<id>) -> the list id."""
-        import re
-        m = (re.search(r"(?:youtube\.com|youtu\.be)/.*[?&]list=([A-Za-z0-9_-]{10,})", text or "")
-             or re.search(r"youtube\.com/browse/VL([A-Za-z0-9_-]{10,})", text or ""))
-        return m.group(1) if m else None
-
-    def playlist(self, list_id: str, info: dict | None = None, limit=500) -> list[dict] | None:
-        """Songs of a public YouTube / YouTube Music playlist or album. No login."""
-        try:
-            import yt_dlp
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-                                   "skip_download": True, "playlistend": limit}) as ydl:
-                res = ydl.extract_info(f"https://www.youtube.com/playlist?list={list_id}", download=False)
-        except Exception as e:
-            self.log.warning("youtube playlist %s failed: %s", list_id, e)
-            return None
-        out = []
-        for e in res.get("entries") or []:
-            if not e or not e.get("id") or (e.get("title") or "") in ("[Private video]", "[Deleted video]"):
-                continue
-            title, artist = self._clean(e.get("title") or "", e.get("channel") or e.get("uploader") or "")
-            out.append({"id": "yt:" + e["id"], "yt": e["id"], "title": title, "artist": artist,
-                        "album": "", "duration": int(e.get("duration") or 0), "art": ""})
-        if info is not None:
-            name = res.get("title") or "Playlist"
-            info["name"] = name[len("Album - "):] if name.startswith("Album - ") else name
-            thumbs = [t for t in res.get("thumbnails") or [] if t.get("url")]
-            info["art"] = thumbs[-1]["url"] if thumbs else ""
-        return out
-
     def quick_id(self, track: dict) -> str:
         """YouTube id for a song: from the cache, else one quick search."""
         k = track.get("yt") or self.cache.get(track.get("id") or "")
@@ -314,11 +298,14 @@ class Decoder:
         args = [ffmpeg, "-hide_banner", "-loglevel", "error"]
         if start > 0:
             args += ["-ss", f"{start:.2f}"]
-        args += ["-i", "pipe:0", "-vn", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        local = src.get("file")
+        args += ["-i", local or "pipe:0", "-vn", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
                  "-f", "f32le", "-ar", str(RATE), "-ac", str(CH), "pipe:1"]
         self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     stdin=subprocess.PIPE, creationflags=NO_WINDOW)
-        threading.Thread(target=self._download, daemon=True, name="download").start()
+                                     stdin=subprocess.DEVNULL if local else subprocess.PIPE, creationflags=NO_WINDOW)
+        if not local:
+            threading.Thread(target=self._download_hls if src.get("hls") else self._download,
+                             daemon=True, name="download").start()
         threading.Thread(target=self._read, daemon=True, name="decode").start()
         threading.Thread(target=self._errors, daemon=True, name="ffmpeg-log").start()
 
@@ -360,6 +347,48 @@ class Decoder:
                     break
                 if total is None:          # server ignored the range: it sent the whole file
                     break
+        except Exception as e:
+            if not self.killed:
+                self.log.warning("song download failed: %s", e)
+        finally:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+
+    def _download_hls(self):
+        """Streams cut into small pieces (SoundCloud): fetch the pieces in order into ffmpeg."""
+        import urllib.parse
+        import urllib.request
+        headers = dict(self.src.get("headers") or {})
+
+        def get(u: str) -> bytes:
+            for attempt in range(4):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(u, headers=headers), timeout=15) as r:
+                        return r.read()
+                except (OSError, ValueError):
+                    if self.killed or attempt == 3:
+                        raise
+                    time.sleep(0.5)
+            return b""
+
+        try:
+            url = self.src["url"]
+            text = get(url).decode("utf-8", "replace")
+            if "#EXT-X-STREAM-INF" in text:          # a list of qualities: take the first
+                url = urllib.parse.urljoin(url, next(l for l in text.splitlines() if l and not l.startswith("#")))
+                text = get(url).decode("utf-8", "replace")
+            for line in text.splitlines():
+                if self.killed:
+                    return
+                line = line.strip()
+                if line.startswith("#EXT-X-MAP:"):
+                    m = re.search(r'URI="([^"]+)"', line)
+                    if m:
+                        self.proc.stdin.write(get(urllib.parse.urljoin(url, m.group(1))))
+                elif line and not line.startswith("#"):
+                    self.proc.stdin.write(get(urllib.parse.urljoin(url, line)))
         except Exception as e:
             if not self.killed:
                 self.log.warning("song download failed: %s", e)

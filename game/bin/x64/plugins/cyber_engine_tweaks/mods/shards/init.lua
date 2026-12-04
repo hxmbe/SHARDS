@@ -706,19 +706,24 @@ registerForEvent("onDraw", function()
         ImGui.SameLine()
         if ImGui.Button("Next") then onShardsSend("next", "", 0) end
         ImGui.Separator()
-        -- Playlists by link: no login, no account needed
-        ImGui.Text("Add a playlist: paste a Spotify or YouTube Music link (no login)")
+        -- Playlists by link or music folders on this PC: no login, no account needed
+        ImGui.Text("Add music: paste a playlist link or a folder on your PC (no login)")
         VR.linkInput = VR.linkInput or ""
-        local lt, lchg = ImGui.InputText("##shardslink", VR.linkInput, 256)
+        local lt, lchg = ImGui.InputText("##shardslink", VR.linkInput, 512)
         if lchg then VR.linkInput = lt end
         ImGui.SameLine()
         if ImGui.Button("Add") and VR.linkInput ~= "" then
             VR.send("add_link", { url = VR.linkInput }); VR.linkInput = ""
         end
-        ImGui.TextDisabled("On the playlist: Share > Copy link. Must be public (or unlisted on YouTube). Spotify loads the first 100 songs.")
+        ImGui.SameLine()
+        if ImGui.Button("Add my Music folder") then VR.send("add_link", { url = "~\\Music" }) end
+        ImGui.TextDisabled("Links: Spotify, YouTube Music, SoundCloud, Apple Music, Deezer (Share > Copy link, must be public).")
+        ImGui.TextDisabled("Folders: copy the path from File Explorer's address bar, e.g. D:\\Music\\Bandcamp")
         if s.status and s.status ~= "" then ImGui.TextWrapped(s.status) end
+        local KIND = { spotify = "Spotify", spotify_album = "Spotify", youtube = "YouTube", soundcloud = "SoundCloud",
+                       apple = "Apple Music", deezer = "Deezer", folder = "Folder" }
         for _, l in ipairs(s.links or {}) do
-            ImGui.Text("  " .. tostring(l.name) .. "  (" .. tostring(l.count) .. ")")
+            ImGui.Text("  " .. tostring(l.name) .. "  (" .. tostring(l.count) .. ", " .. (KIND[l.kind] or "link") .. ")")
             ImGui.SameLine()
             if ImGui.SmallButton("Remove##" .. tostring(l.id)) then VR.send("remove_link", { id = l.id }) end
         end

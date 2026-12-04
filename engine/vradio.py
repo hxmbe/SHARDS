@@ -32,7 +32,8 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 from player import Player, Resolver  # noqa: E402
-from spotify_lib import playlist_id_from_link, public_playlist, Spotify  # noqa: E402
+import sources  # noqa: E402
+from spotify_lib import Spotify  # noqa: E402
 
 # Everything the engine saves (sign-in, library, caches, log) lives outside the game folder,
 # so reinstalling or updating the mod never loses it.
@@ -159,6 +160,7 @@ class Station:
         self.resolver = Resolver(DATA_DIR / "yt_cache.json", log)
         self.encoder = Encoder(cfg)
         self.player = Player(cfg["ffmpeg"], self.resolver, log, self.changed)
+        self.folders = sources.Folders(cfg["ffmpeg"], DATA_DIR / "local_tags.json", log)
         self.player.output = self._out
         self.lock = threading.RLock()
         self.listeners = 0
@@ -224,7 +226,7 @@ class Station:
             self.saved = [s for s in self.saved if self._key(s) != k]
             self.status = "Removed from Saved"
         else:
-            self.saved.insert(0, {f: t.get(f, "") for f in ("id", "yt", "title", "artist", "album", "duration")})
+            self.saved.insert(0, {f: t[f] for f in ("id", "yt", "page", "file", "pic", "title", "artist", "album", "duration") if f in t})
             self.status = "Saved"
         atomic_write(self.saved_path, self.saved)  # type: ignore[arg-type]
         self.status_until = time.monotonic() + 2.0
@@ -279,7 +281,7 @@ class Station:
             else:
                 self.status = self._spotify_note() or "No liked songs found"
         else:
-            self.status = "Use Search, or paste a playlist link in the CET overlay"
+            self.status = "Use Search, or add a playlist link or music folder in the CET overlay"
         self.paused_by_tuneout = False
         self.changed()
 
@@ -502,7 +504,7 @@ class Station:
         try:
             if what == "liked":
                 if not self.spotify.connected:
-                    self._show("info", "Liked Songs", [], extra={"message": "Liked Songs needs a Spotify login, which is optional. Paste Spotify or YouTube Music playlist links in the CET overlay (SHARDS window) instead, and press V to save songs to Saved."})
+                    self._show("info", "Liked Songs", [], extra={"message": "Liked Songs needs a Spotify login, which is optional. Paste playlist links or add a music folder in the CET overlay (SHARDS window) instead, and press V to save songs to Saved."})
                 else:
                     items = self._liked_all()
                     self._show("liked", "Liked Songs", items,
@@ -512,18 +514,19 @@ class Station:
                 have = {x["id"] for x in mine}
                 items = [x for x in self.links if x["id"] not in have] + mine
                 self._show("playlists", "Playlists", items,
-                           extra={"message": (self._spotify_note() if self.spotify.connected else "") or "Paste a Spotify or YouTube Music playlist link in the CET overlay (SHARDS window). No login needed. Use Share > Copy link on the playlist."})
+                           extra={"message": (self._spotify_note() if self.spotify.connected else "") or "Open the CET overlay (SHARDS window) and paste a playlist link (Spotify, YouTube Music, SoundCloud, Apple Music, Deezer) or a music folder on your PC. No login needed."})
             elif what == "playlist":
                 key = "pl:" + c["id"]
                 pl = next((p for p in self.cache.get("playlists") or [] if p.get("id") == c["id"]), {})
                 linked = next((x for x in self.links if x["id"] == c["id"]), None)
-                if linked and c["id"].startswith("yt:"):
-                    items = self._cached(key, lambda: self.resolver.playlist(c["id"][3:])) or []
-                    msg = "Couldn't load this playlist. Check it's public or unlisted on YouTube Music, or try again in a moment."
-                elif linked and not self.spotify.connected:
-                    items = self._cached(key, lambda: public_playlist(c["id"], log)) or []
-                    msg = "Couldn't load this playlist. Check it's public in Spotify, or try again in a moment."
-                    if len(items) >= 100:
+                kind = (linked or {}).get("kind", "spotify")
+                if linked and (kind != "spotify" or not self.spotify.connected):
+                    if kind == "folder":
+                        self.cache_times[key] = 0           # show it now, pick up new files in the background
+                    items = self._cached(key, lambda: sources.load(kind, linked.get("key") or c["id"], log, {}, self.folders)) or []
+                    msg = ("No music files found in this folder." if kind == "folder" else
+                           "Couldn't load this playlist. Check it's public, or try again in a moment.")
+                    if kind == "spotify" and len(items) >= 100:
                         self.status, self.status_until = "First 100 songs (Spotify limit for links)", time.monotonic() + 7.0
                 elif pl and not pl.get("count"):
                     items, msg = [], "This playlist is empty."
@@ -573,28 +576,38 @@ class Station:
             return []
 
     def _add_link(self, text: str):
-        """Playlist from a pasted share link (Spotify, YouTube Music or YouTube). No login, no app."""
-        yid = Resolver.list_id_from_link(text)
-        pid = ("yt:" + yid) if yid else playlist_id_from_link(text)
-        if not pid:
-            self.status, self.status_until = "That isn't a Spotify or YouTube Music playlist link", time.monotonic() + 5.0
+        """Playlist from a pasted link (Spotify, YouTube Music, SoundCloud, Apple Music, Deezer) or a
+        music folder on this PC. No logins."""
+        def say(msg: str, secs: float = 6.0):
+            self.status, self.status_until = msg, time.monotonic() + secs
             self.changed()
-            return
-        self.status = "Loading playlist..."
-        self.changed()
+
+        got = sources.parse(text)
+        if not got:
+            return say("That isn't a playlist link or a folder. Try a Spotify, YouTube Music, SoundCloud, "
+                       "Apple Music or Deezer link, or a folder like C:\\Users\\you\\Music", 8.0)
+        kind, key = got
+        if kind == "badfolder":
+            return say("Can't find that folder: " + key)
+        if kind == "bandcamp":
+            return say("Bandcamp doesn't let apps read its pages. Download your Bandcamp music and add "
+                       "that folder here instead (paste the folder path).", 10.0)
+        say("Reading your music folder..." if kind == "folder" else "Loading playlist...", 120.0)
         info: dict = {}
-        songs = self.resolver.playlist(yid, info) if yid else public_playlist(pid, log, info)
+        songs = sources.load(kind, key, log, info, self.folders,
+                             progress=lambda d, n: say(f"Reading your music folder... {d}/{n}", 60.0))
         if not songs:
-            self.status, self.status_until = "Couldn't read that playlist. Is it public?", time.monotonic() + 6.0
-            self.changed()
-            return
-        entry = {"id": pid, "name": info.get("name") or "Playlist", "count": len(songs),
-                 "art": info.get("art", ""), "owner": "link"}
-        self.links = [entry] + [x for x in self.links if x["id"] != pid]
+            return say("No music files found in that folder." if kind == "folder" else
+                       "Couldn't read that playlist. Is it public?")
+        lid = sources.link_id(kind, key)
+        entry = {"id": lid, "name": info.get("name") or "Playlist", "count": len(songs),
+                 "art": info.get("art", ""), "owner": "folder" if kind == "folder" else "link",
+                 "kind": kind, "key": key}
+        self.links = [entry] + [x for x in self.links if x["id"] != lid]
         atomic_write(DATA_DIR / "links.json", self.links)
-        self._store("pl:" + pid, songs)
-        self.status, self.status_until = f'Added "{entry["name"]}" ({len(songs)} songs)', time.monotonic() + 5.0
-        log.info("link added %s %d songs", pid, len(songs))
+        self._store("pl:" + lid, songs)
+        log.info("link added %s %s %d songs", kind, lid, len(songs))
+        say(f'Added "{entry["name"]}" ({len(songs)} songs)', 5.0)
         if self.view_meta.get("kind") == "playlists" or self.view_meta.get("kind") == "info" and self.view_meta.get("title") == "Playlists":
             self._open({"what": "playlists"})
         self.changed()
@@ -687,7 +700,7 @@ class Station:
             atomic_write(self.mod_dir / "state.json", {
                 "seq": self.state_seq, "label": label(snap["track"]) or self.status or "SHARDS",
                 "status": self.status, "connected": self.spotify.connected, "live": self.live,
-                "has_client": bool(self.spotify.client_id), "links": [{"id": x["id"], "name": x["name"], "count": x["count"]} for x in self.links], "redirect": self.cfg["spotify_redirect"],
+                "has_client": bool(self.spotify.client_id), "links": [{"id": x["id"], "name": x["name"], "count": x["count"], "kind": x.get("kind", "spotify")} for x in self.links], "redirect": self.cfg["spotify_redirect"],
                 "saved": self.is_saved(snap["track"]), "artkey": self.art_key, **snap})
 
     # ---------------------------------------------------------------- cover art (drawn in-game as a pixel grid)
@@ -699,6 +712,8 @@ class Station:
     def _thumb_url(self, t: dict) -> str:
         if t.get("art"):
             return t["art"]
+        if t.get("file"):
+            return "file:" + t["file"] + ("" if t.get("pic", True) else "|nopic")
         yt = t.get("yt") or self.resolver.cache.get(t.get("id") or "")
         if isinstance(yt, dict):
             yt = yt.get("id")
@@ -742,12 +757,18 @@ class Station:
     def _cover_hex(self, url: str, n: int) -> str:
         """Download a picture and shrink its centre square to n x n colours (hex rgb, row by row)."""
         import urllib.request
-        try:
-            with urllib.request.urlopen(url, timeout=8) as r:
-                data = r.read()
-        except Exception as e:
-            log.warning("cover download failed: %s", e)
-            return ""
+        if url.startswith("file:"):
+            path, _, flag = url[5:].partition("|")
+            data = self.folders.cover_bytes({"file": path, "pic": flag != "nopic"})
+            if not data:
+                return ""
+        else:
+            try:
+                with urllib.request.urlopen(url, timeout=8) as r:
+                    data = r.read()
+            except Exception as e:
+                log.warning("cover download failed: %s", e)
+                return ""
         try:
             import io
             from PIL import Image
