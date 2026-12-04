@@ -1,0 +1,16 @@
+{
+    "displayName": "100.7 SHARDS",
+    "fm": 100.7,
+    "volume": 1.0,
+    "icon": "UIIcon.RadioHipHop",
+    "customIcon": {
+        "inkAtlasPath": "",
+        "inkAtlasPart": "",
+        "useCustom": false
+    },
+    "streamInfo": {
+        "streamURL": "http://127.0.0.1:8777/vradio.mp3",
+        "isStream": true
+    },
+    "order": []
+}

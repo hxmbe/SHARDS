@@ -1,0 +1,16 @@
+SHARDS ships these programs inside red4ext\plugins\SHARDS. Each keeps its own license.
+
+FFmpeg (ffmpeg\ffmpeg.exe)
+  GPL v3 build by BtbN (github.com/BtbN/FFmpeg-Builds), version N-126374-g089a48eb36-20260831.
+  Unmodified. Source: https://github.com/FFmpeg/FFmpeg (commit 089a48eb36) and the build
+  scripts at https://github.com/BtbN/FFmpeg-Builds. License: licenses\ffmpeg-GPLv3.txt
+
+Python 3.13 embeddable runtime (runtime\)
+  Python Software Foundation License. https://docs.python.org/3/license.html
+
+Python packages in runtime\Lib\site-packages (license texts in red4ext\plugins\SHARDS\licenses):
+  yt-dlp (Unlicense), numpy (BSD-3-Clause), Pillow (MIT-CMU / HPND), requests (Apache 2.0),
+  urllib3 (MIT), certifi (MPL 2.0), charset-normalizer (MIT), idna (BSD-3-Clause),
+  Brotli (MIT)
+
+SHARDS itself (SHARDS.dll, engine\, Shards.reds, init.lua) by humbe.
