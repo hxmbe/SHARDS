@@ -52,7 +52,7 @@ def main(out: Path):
     for src, name in PACKAGES:
         copy(src / name, sp / name)
     eng = root / "engine"
-    for n in ("vradio.py", "player.py", "spotify_lib.py", "shards_boot.py"):
+    for n in ("vradio.py", "player.py", "spotify_lib.py", "sources.py", "shards_boot.py"):
         shutil.copy2(VR / "engine_src" / n, eng / n) if eng.exists() else (eng.mkdir(), shutil.copy2(VR / "engine_src" / n, eng / n))
     compileall.compile_dir(str(eng), quiet=1)
     compileall.compile_dir(str(sp), quiet=1, workers=4)

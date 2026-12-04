@@ -1,6 +1,6 @@
 # SHARDS
 
-Your own music inside the Cyberpunk 2077 radio. Search any song, paste in Spotify or YouTube Music playlist links (no login), keep a saved list, and it keeps playing through missions and scenes.
+Your own music inside the Cyberpunk 2077 radio. Search any song, paste in playlist links from Spotify, YouTube Music, SoundCloud, Apple Music or Deezer (no login), play music folders from your PC, keep a saved list, and it keeps playing through missions and scenes.
 
 Nexus page: https://www.nexusmods.com/cyberpunk2077/mods/40508
 
@@ -13,7 +13,7 @@ This repo is the full source of the mod, so anyone can check what it does before
 | In-game player screen (Radioport / car radio) | `r6/scripts/SHARDS/Shards.reds` | `game/r6/...` |
 | CET window, settings, volume ducking | `bin/x64/plugins/cyber_engine_tweaks/mods/shards/init.lua` | `game/bin/...` |
 | The 100.7 SHARDS station (RadioExt) | `.../radioExt/radios/SHARDS/metadata.json` | `game/bin/...` |
-| Music engine (search, playlists, streaming) | `red4ext/plugins/SHARDS/engine/*.py` | `engine/` |
+| Music engine (search, playlists, links, local folders, streaming) | `red4ext/plugins/SHARDS/engine/*.py` | `engine/` |
 | Tiny RED4ext plugin that starts the engine inside the game | `red4ext/plugins/SHARDS/SHARDS.dll` | `plugin/shards_plugin.c` |
 
 ## The executables, honestly
@@ -32,7 +32,7 @@ b9989f24e63be74e72aa45fec10a114ce660b562e4303d5f296f4fc8ba7cc896  ffmpeg.exe  (F
 e820bf024efd2b56bb2b82791e6b6ddc7303f070f8e72cba7637482a8a906238  python313.dll
 ```
 
-What the engine talks to on the internet: YouTube (to find and stream the songs, through yt-dlp), Spotify's public playlist pages and YouTube playlists (for pasted links), and the Spotify Web API only if you use the optional login. It reads your library, never changes anything. Everything it saves lives in `%LOCALAPPDATA%\SHARDS`.
+What the engine talks to on the internet: YouTube (to find and stream the songs, through yt-dlp), the public playlist pages of Spotify, YouTube, SoundCloud, Apple Music and Deezer's public API (for pasted links), SoundCloud (to play SoundCloud songs), and the Spotify Web API only if you use the optional login. It reads your library, never changes anything. Everything it saves lives in `%LOCALAPPDATA%\SHARDS`.
 
 ## Building it yourself
 
