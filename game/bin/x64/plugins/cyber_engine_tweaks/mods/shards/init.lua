@@ -707,7 +707,7 @@ registerForEvent("onDraw", function()
         if ImGui.Button("Next") then onShardsSend("next", "", 0) end
         ImGui.Separator()
         -- Playlists by link: no login, no account needed
-        ImGui.Text("Add a Spotify playlist (paste its link, no login)")
+        ImGui.Text("Add a playlist: paste a Spotify or YouTube Music link (no login)")
         VR.linkInput = VR.linkInput or ""
         local lt, lchg = ImGui.InputText("##shardslink", VR.linkInput, 256)
         if lchg then VR.linkInput = lt end
@@ -715,7 +715,7 @@ registerForEvent("onDraw", function()
         if ImGui.Button("Add") and VR.linkInput ~= "" then
             VR.send("add_link", { url = VR.linkInput }); VR.linkInput = ""
         end
-        ImGui.TextDisabled("In Spotify: ... > Share > Copy link to playlist. Public playlists, first 100 songs.")
+        ImGui.TextDisabled("On the playlist: Share > Copy link. Must be public (or unlisted on YouTube). Spotify loads the first 100 songs.")
         if s.status and s.status ~= "" then ImGui.TextWrapped(s.status) end
         for _, l in ipairs(s.links or {}) do
             ImGui.Text("  " .. tostring(l.name) .. "  (" .. tostring(l.count) .. ")")

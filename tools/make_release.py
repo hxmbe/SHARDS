@@ -8,7 +8,7 @@ ships is exactly what was tested.
 import shutil, sys, zipfile
 from pathlib import Path
 
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.0.0"
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.1.0"
 ROOT = Path(__file__).resolve().parents[1]
 GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077")
 DIST_PLUGIN = ROOT / "dist" / "red4ext" / "plugins" / "SHARDS"

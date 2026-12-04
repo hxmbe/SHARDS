@@ -502,7 +502,7 @@ class Station:
         try:
             if what == "liked":
                 if not self.spotify.connected:
-                    self._show("info", "Liked Songs", [], extra={"message": "Liked Songs needs a Spotify login, which is optional. Paste playlist links in the CET overlay (SHARDS window) instead, and press V to save songs to Saved."})
+                    self._show("info", "Liked Songs", [], extra={"message": "Liked Songs needs a Spotify login, which is optional. Paste Spotify or YouTube Music playlist links in the CET overlay (SHARDS window) instead, and press V to save songs to Saved."})
                 else:
                     items = self._liked_all()
                     self._show("liked", "Liked Songs", items,
@@ -512,12 +512,15 @@ class Station:
                 have = {x["id"] for x in mine}
                 items = [x for x in self.links if x["id"] not in have] + mine
                 self._show("playlists", "Playlists", items,
-                           extra={"message": (self._spotify_note() if self.spotify.connected else "") or "Paste a Spotify playlist link in the CET overlay (SHARDS window). No login needed. In Spotify: ... > Share > Copy link to playlist."})
+                           extra={"message": (self._spotify_note() if self.spotify.connected else "") or "Paste a Spotify or YouTube Music playlist link in the CET overlay (SHARDS window). No login needed. Use Share > Copy link on the playlist."})
             elif what == "playlist":
                 key = "pl:" + c["id"]
                 pl = next((p for p in self.cache.get("playlists") or [] if p.get("id") == c["id"]), {})
                 linked = next((x for x in self.links if x["id"] == c["id"]), None)
-                if linked and not self.spotify.connected:
+                if linked and c["id"].startswith("yt:"):
+                    items = self._cached(key, lambda: self.resolver.playlist(c["id"][3:])) or []
+                    msg = "Couldn't load this playlist. Check it's public or unlisted on YouTube Music, or try again in a moment."
+                elif linked and not self.spotify.connected:
                     items = self._cached(key, lambda: public_playlist(c["id"], log)) or []
                     msg = "Couldn't load this playlist. Check it's public in Spotify, or try again in a moment."
                     if len(items) >= 100:
@@ -570,16 +573,17 @@ class Station:
             return []
 
     def _add_link(self, text: str):
-        """Playlist from a pasted share link. Reads Spotify's public player page: no login, no app."""
-        pid = playlist_id_from_link(text)
+        """Playlist from a pasted share link (Spotify, YouTube Music or YouTube). No login, no app."""
+        yid = Resolver.list_id_from_link(text)
+        pid = ("yt:" + yid) if yid else playlist_id_from_link(text)
         if not pid:
-            self.status, self.status_until = "That isn't a Spotify playlist link", time.monotonic() + 5.0
+            self.status, self.status_until = "That isn't a Spotify or YouTube Music playlist link", time.monotonic() + 5.0
             self.changed()
             return
         self.status = "Loading playlist..."
         self.changed()
         info: dict = {}
-        songs = public_playlist(pid, log, info)
+        songs = self.resolver.playlist(yid, info) if yid else public_playlist(pid, log, info)
         if not songs:
             self.status, self.status_until = "Couldn't read that playlist. Is it public?", time.monotonic() + 6.0
             self.changed()
