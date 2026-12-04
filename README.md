@@ -1,6 +1,6 @@
 # SHARDS
 
-Your own music inside the Cyberpunk 2077 radio. Search any song, paste in Spotify playlist links (no login), keep a saved list, and it keeps playing through missions and scenes.
+Your own music inside the Cyberpunk 2077 radio. Search any song, paste in Spotify or YouTube Music playlist links (no login), keep a saved list, and it keeps playing through missions and scenes.
 
 Nexus page: https://www.nexusmods.com/cyberpunk2077/mods/40508
 
@@ -32,7 +32,7 @@ b9989f24e63be74e72aa45fec10a114ce660b562e4303d5f296f4fc8ba7cc896  ffmpeg.exe  (F
 e820bf024efd2b56bb2b82791e6b6ddc7303f070f8e72cba7637482a8a906238  python313.dll
 ```
 
-What the engine talks to on the internet: YouTube (to find and stream the songs, through yt-dlp), Spotify's public playlist pages (for pasted links), and the Spotify Web API only if you use the optional login. It reads your library, never changes anything. Everything it saves lives in `%LOCALAPPDATA%\SHARDS`.
+What the engine talks to on the internet: YouTube (to find and stream the songs, through yt-dlp), Spotify's public playlist pages and YouTube playlists (for pasted links), and the Spotify Web API only if you use the optional login. It reads your library, never changes anything. Everything it saves lives in `%LOCALAPPDATA%\SHARDS`.
 
 ## Building it yourself
 

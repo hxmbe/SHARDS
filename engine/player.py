@@ -237,6 +237,38 @@ class Resolver:
             self.log.warning("mix failed for %s: %s", yt_id, e)
             return []
 
+    @staticmethod
+    def list_id_from_link(text: str) -> str | None:
+        """YouTube / YouTube Music playlist or album link (...?list=<id>) -> the list id."""
+        import re
+        m = (re.search(r"(?:youtube\.com|youtu\.be)/.*[?&]list=([A-Za-z0-9_-]{10,})", text or "")
+             or re.search(r"youtube\.com/browse/VL([A-Za-z0-9_-]{10,})", text or ""))
+        return m.group(1) if m else None
+
+    def playlist(self, list_id: str, info: dict | None = None, limit=500) -> list[dict] | None:
+        """Songs of a public YouTube / YouTube Music playlist or album. No login."""
+        try:
+            import yt_dlp
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+                                   "skip_download": True, "playlistend": limit}) as ydl:
+                res = ydl.extract_info(f"https://www.youtube.com/playlist?list={list_id}", download=False)
+        except Exception as e:
+            self.log.warning("youtube playlist %s failed: %s", list_id, e)
+            return None
+        out = []
+        for e in res.get("entries") or []:
+            if not e or not e.get("id") or (e.get("title") or "") in ("[Private video]", "[Deleted video]"):
+                continue
+            title, artist = self._clean(e.get("title") or "", e.get("channel") or e.get("uploader") or "")
+            out.append({"id": "yt:" + e["id"], "yt": e["id"], "title": title, "artist": artist,
+                        "album": "", "duration": int(e.get("duration") or 0), "art": ""})
+        if info is not None:
+            name = res.get("title") or "Playlist"
+            info["name"] = name[len("Album - "):] if name.startswith("Album - ") else name
+            thumbs = [t for t in res.get("thumbnails") or [] if t.get("url")]
+            info["art"] = thumbs[-1]["url"] if thumbs else ""
+        return out
+
     def quick_id(self, track: dict) -> str:
         """YouTube id for a song: from the cache, else one quick search."""
         k = track.get("yt") or self.cache.get(track.get("id") or "")
