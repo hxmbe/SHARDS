@@ -42,6 +42,8 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 GAME_DIR = Path(os.environ["SHARDS_GAME"]) if os.environ.get("SHARDS_GAME") else None
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
+VERSION = "1.2.0"
+MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
 THUMB_N = 8        # little covers on list rows (8 x 8 colours)
@@ -211,6 +213,11 @@ class Station:
             self.saved = []
         self.links: list[dict] = self._load_links()   # playlists added by pasting a share link
         (self.mod_dir / "cmd.json").unlink(missing_ok=True)  # never replay old button presses
+        self.started = time.monotonic()
+        self.last_debug = 0.0
+        self.stations_sig = None
+        self.tuned: str | None = None  # playlist station the game last tuned in to (None = 100.7 SHARDS)
+        self._sync_stations()
 
     # ---------------------------------------------------------------- saved songs (the in-game playlist)
     @staticmethod
@@ -243,15 +250,126 @@ class Station:
         self.dirty = True
 
     # ---------------------------------------------------------------- game tuning in / out
-    def joined(self):
+    def joined(self, list_id: str | None = None):
         with self.lock:
             self.listeners += 1
+            # Only a station change switches playlists. Reconnects to the same station (loading screens,
+            # missions) keep whatever you picked in the player meanwhile.
+            switch = bool(list_id) and (list_id != self.tuned or not self.player.queue)
+            self.tuned = list_id
             if not self.live:
                 self.encoder.start()
                 self.live = True
                 self.player.hold = False
                 log.info("LIVE")
-                threading.Thread(target=self._autoplay, daemon=True).start()
+                if not switch:
+                    threading.Thread(target=self._autoplay, daemon=True).start()
+            if switch:
+                threading.Thread(target=self._tune, args=(list_id,), daemon=True).start()
+
+    def _tune(self, list_id: str):
+        """Tuned in to a playlist's own station: play that playlist, shuffled."""
+        entry = next((x for x in self._station_lists() if x["id"] == list_id), None)
+        name = (entry or {}).get("name") or "Playlist"
+        self.status = f"Loading {name}..."
+        self.changed()
+        items, msg = self._playlist_items({"id": list_id, "name": name})
+        if items:
+            self.player.set_queue(items, random.randrange(len(items)), name, shuffle=True)
+            self.status = ""
+            log.info("station %s: %d songs", name, len(items))
+        else:
+            self.status, self.status_until = msg or "Couldn't load this playlist", time.monotonic() + 8.0
+        self.paused_by_tuneout = False
+        self.changed()
+
+    # ---------------------------------------------------------------- one radio station per playlist
+    def _station_lists(self) -> list[dict]:
+        mine = (self.cache.get("playlists") or []) if self.spotify.connected else []
+        out, seen = [], set()
+        for x in self.links + mine:
+            if x.get("id") and x["id"] not in seen and int(x.get("count") or 0) > 0:
+                seen.add(x["id"])
+                out.append(x)
+        return out[:MAX_STATIONS]
+
+    def _sync_stations(self):
+        """Write a RadioExt station for each playlist (100.8, 100.9...). RadioExt reads them when the
+        game starts, so new ones show up in the radio list after a restart."""
+        try:
+            radios = self.mod_dir.parent / "radioExt" / "radios"
+            if not radios.is_dir():
+                return
+            lists = self._station_lists()
+            sig = [(x["id"], x.get("name")) for x in lists]
+            if sig == self.stations_sig:
+                return
+            self.stations_sig = sig
+            from urllib.parse import quote
+            for i, x in enumerate(lists, 1):
+                fm = round(100.7 + 0.1 * i, 1)
+                name = " ".join(str(x.get("name") or "Playlist").split())
+                if len(name) > 24:
+                    name = name[:23].rstrip() + "."
+                meta = {"displayName": f"{fm} {name}", "fm": fm, "volume": 1.0, "icon": "UIIcon.RadioHipHop",
+                        "customIcon": {"inkAtlasPath": "", "inkAtlasPart": "", "useCustom": False},
+                        "streamInfo": {"streamURL": f"http://127.0.0.1:{self.cfg['port']}{self.cfg['path']}?list={quote(x['id'], safe='')}",
+                                       "isStream": True},
+                        "order": []}
+                d = radios / f"SHARDS_{i}"
+                d.mkdir(exist_ok=True)
+                f = d / "metadata.json"
+                text = json.dumps(meta, indent=4)
+                if not f.exists() or f.read_text(encoding="utf-8") != text:
+                    f.write_text(text, encoding="utf-8")
+            for d in radios.glob("SHARDS_*"):
+                try:
+                    n = int(d.name.split("_", 1)[1])
+                except ValueError:
+                    continue
+                if n > len(lists):
+                    (d / "metadata.json").unlink(missing_ok=True)
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+            log.info("playlist stations: %s", ", ".join(n for _, n in sig) or "none")
+        except Exception:
+            log.exception("couldn't write playlist stations")
+
+    # ---------------------------------------------------------------- debug info (CET "Copy debug info")
+    def _write_debug(self):
+        def tail(path: Path, n: int) -> str:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 16000))
+                    lines = f.read().decode("utf-8", "replace").splitlines()
+                return "\n".join(lines[-n:])
+            except OSError:
+                return "(none)"
+        up = int(time.monotonic() - self.started)
+        lines = [
+            f"engine {VERSION}, Python {sys.version.split()[0]}",
+            f"engine folder: {APP_DIR}",
+            f"data folder: {DATA_DIR}",
+            f"CET folder: {self.mod_dir}",
+            f"running for: {up // 60} min {up % 60} s",
+            f"stream: {'live' if self.live else 'idle'}, {self.listeners} listening, encoder {'on' if self.encoder.running else 'off'}",
+            f"spotify login: {'yes' if self.spotify.connected else 'no'}",
+            "links: " + ("; ".join(f"{x.get('name')} ({x.get('kind', 'spotify')}, {x.get('count')})" for x in self.links) or "none"),
+            "stations: " + (", ".join(n for _, n in (self.stations_sig or [])) or "none"),
+            f"songs looked up: {len(self.resolver.cache)}",
+            "----- engine_output.txt -----",
+            tail(DATA_DIR / "engine_output.txt", 15),
+            "----- shards.log (last 40 lines) -----",
+            tail(LOG_PATH, 40),
+        ]
+        text = "\n".join(lines) + "\n"
+        cid = self.spotify.client_id or ""
+        if len(cid) >= 8:
+            text = text.replace(cid, "[hidden]")      # older logs may still have it
+        (self.mod_dir / "debug.txt").write_text(text, encoding="utf-8")
 
     def _autoplay(self):
         p = self.player
@@ -431,7 +549,7 @@ class Station:
     def handle(self, c: dict):
         op = c.get("op")
         p = self.player
-        log.info("cmd %s", c)
+        log.info("cmd %s", {**c, "id": "[hidden]"} if c.get("op") == "client_id" else c)   # never log the Client ID
         if op in ("play", "resume"):
             p.resume() if p.queue else threading.Thread(target=self._autoplay, daemon=True).start()
         elif op == "pause":
@@ -473,6 +591,7 @@ class Station:
         elif op == "remove_link":
             self.links = [x for x in self.links if x["id"] != c.get("id")]
             atomic_write(DATA_DIR / "links.json", self.links)
+            self._sync_stations()
             self.status, self.status_until = "Playlist removed", time.monotonic() + 3.0
         elif op == "disconnect":
             self.spotify.token = None
@@ -518,33 +637,7 @@ class Station:
                 self._show("playlists", "Playlists", items,
                            extra={"message": (self._spotify_note() if self.spotify.connected else "") or "Open the CET overlay (SHARDS window) and paste a playlist link (Spotify, YouTube Music, SoundCloud, Apple Music, Deezer) or a music folder on your PC. No login needed."})
             elif what == "playlist":
-                key = "pl:" + c["id"]
-                pl = next((p for p in self.cache.get("playlists") or [] if p.get("id") == c["id"]), {})
-                linked = next((x for x in self.links if x["id"] == c["id"]), None)
-                kind = (linked or {}).get("kind", "spotify")
-                if linked and (kind != "spotify" or not self.spotify.connected):
-                    if kind == "folder":
-                        self.cache_times[key] = 0           # show it now, pick up new files in the background
-                    items = self._cached(key, lambda: sources.load(kind, linked.get("key") or c["id"], log, {}, self.folders)) or []
-                    msg = ("No music files found in this folder." if kind == "folder" else
-                           "Couldn't load this playlist. Check it's public, or try again in a moment.")
-                    if kind == "spotify" and len(items) >= 100:
-                        self.status, self.status_until = "First 100 songs (Spotify limit for links)", time.monotonic() + 7.0
-                elif pl and not pl.get("count"):
-                    items, msg = [], "This playlist is empty."
-                else:
-                    got = self._cached(key, lambda: self.spotify.playlist_tracks(c["id"]))
-                    items = got or []
-                    msg = self._spotify_note() or (
-                        "This playlist is empty." if got is not None else
-                        "Couldn't load this playlist right now. Try again in a moment."
-                        if self.spotify.last_status not in (401, 403) else
-                        "Spotify only shares this playlist's songs with its owner (it's private). "
-                        "Tip: in Spotify, add its songs to a playlist of your own and they'll show up here.")
-                    listed = int(pl.get("count") or 0)
-                    if items and listed > len(items) + 5 and len(items) >= 70:
-                        self.status = f"First {len(items)} of {listed} songs (Spotify limit)"
-                        self.status_until = time.monotonic() + 7.0
+                items, msg = self._playlist_items(c)
                 self._show("playlist", c.get("name") or "Playlist", items, extra={"message": msg})
             elif what == "search":
                 q = (c.get("q") or "").strip()
@@ -569,6 +662,37 @@ class Station:
             if self.status == "Loading...":
                 self.status = ""
             self.changed()
+
+    def _playlist_items(self, c: dict) -> tuple[list[dict], str]:
+        """Songs of a playlist (Spotify, a pasted link or a folder) and a message if there are none."""
+        key = "pl:" + c["id"]
+        pl = next((p for p in self.cache.get("playlists") or [] if p.get("id") == c["id"]), {})
+        linked = next((x for x in self.links if x["id"] == c["id"]), None)
+        kind = (linked or {}).get("kind", "spotify")
+        if linked and (kind != "spotify" or not self.spotify.connected):
+            if kind == "folder":
+                self.cache_times[key] = 0           # show it now, pick up new files in the background
+            items = self._cached(key, lambda: sources.load(kind, linked.get("key") or c["id"], log, {}, self.folders)) or []
+            msg = ("No music files found in this folder." if kind == "folder" else
+                   "Couldn't load this playlist. Check it's public, or try again in a moment.")
+            if kind == "spotify" and len(items) >= 100:
+                self.status, self.status_until = "First 100 songs (Spotify limit for links)", time.monotonic() + 7.0
+        elif pl and not pl.get("count"):
+            items, msg = [], "This playlist is empty."
+        else:
+            got = self._cached(key, lambda: self.spotify.playlist_tracks(c["id"]))
+            items = got or []
+            msg = self._spotify_note() or (
+                "This playlist is empty." if got is not None else
+                "Couldn't load this playlist right now. Try again in a moment."
+                if self.spotify.last_status not in (401, 403) else
+                "Spotify only shares this playlist's songs with its owner (it's private). "
+                "Tip: in Spotify, add its songs to a playlist of your own and they'll show up here.")
+            listed = int(pl.get("count") or 0)
+            if items and listed > len(items) + 5 and len(items) >= 70:
+                self.status = f"First {len(items)} of {listed} songs (Spotify limit)"
+                self.status_until = time.monotonic() + 7.0
+        return items, msg
 
     def _load_links(self) -> list[dict]:
         try:
@@ -609,7 +733,10 @@ class Station:
         atomic_write(DATA_DIR / "links.json", self.links)
         self._store("pl:" + lid, songs)
         log.info("link added %s %s %d songs", kind, lid, len(songs))
-        say(f'Added "{entry["name"]}" ({len(songs)} songs)', 5.0)
+        self._sync_stations()
+        on_radio = any(x["id"] == lid for x in self._station_lists())
+        say(f'Added "{entry["name"]}" ({len(songs)} songs)' +
+            (". It gets its own radio station next time you start the game." if on_radio else ""), 7.0)
         if self.view_meta.get("kind") == "playlists" or self.view_meta.get("kind") == "info" and self.view_meta.get("title") == "Playlists":
             self._open({"what": "playlists"})
         self.changed()
@@ -692,6 +819,13 @@ class Station:
             self.status = ""
             self.dirty = True
         self._art_tick(self.player.current)
+        if now - self.last_debug > 20.0:
+            self.last_debug = now
+            self._sync_stations()
+            try:
+                self._write_debug()
+            except Exception as e:
+                log.warning("couldn't write debug.txt: %s", e)
         if self.player.playing and now - self.last_state > 0.5:
             self.dirty = True   # keeps position fresh for the device's progress bar
         elif now - self.last_state > 3.0:
@@ -721,6 +855,8 @@ class Station:
         yt = t.get("yt") or self.resolver.cache.get(t.get("id") or "")
         if isinstance(yt, dict):
             yt = yt.get("id")
+        if isinstance(yt, str) and yt.startswith("sc:"):     # came from SoundCloud: no YouTube cover
+            return ""
         return f"https://i.ytimg.com/vi/{yt}/mqdefault.jpg" if yt else ""
 
     def _want_thumbs(self, offset: int):
@@ -856,7 +992,8 @@ def make_handler(st: Station):
             q: deque = deque()
             log.info("game tuned in")
             try:
-                st.joined()
+                from urllib.parse import parse_qs, urlsplit
+                st.joined((parse_qs(urlsplit(self.path).query).get("list") or [None])[0])
                 with enc.cond:
                     q.extend(enc.recent)
                     enc.clients.append(q)

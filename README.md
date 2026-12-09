@@ -15,6 +15,7 @@ This is all the code for the mod. I put it up so people can see what it does bef
 | The player screen on the Radioport and car radio | `r6/scripts/SHARDS/Shards.reds` | `game/r6/...` |
 | The CET window, settings and volume dipping | `bin/x64/plugins/cyber_engine_tweaks/mods/shards/init.lua` | `game/bin/...` |
 | The 100.7 SHARDS station (uses RadioExt) | `.../radioExt/radios/SHARDS/metadata.json` | `game/bin/...` |
+| One station per playlist (written by the engine, not shipped) | `.../radioExt/radios/SHARDS_1`, `SHARDS_2`... | `engine/vradio.py` |
 | The music engine (search, playlists, links, folders, streaming) | `red4ext/plugins/SHARDS/engine/*.py` | `engine/` |
 | The RED4ext plugin that starts the engine | `red4ext/plugins/SHARDS/SHARDS.dll` | `plugin/shards_plugin.c` |
 
@@ -26,7 +27,7 @@ Since the mod comes with programs, Nexus holds new uploads for a manual check, a
 - **ffmpeg.exe** is the normal FFmpeg Windows build from BtbN/FFmpeg-Builds (GPLv3). I didn't change it. It turns the audio into the stream the radio plays.
 - **runtime/** is Python 3.13 copied from the official python.org install, plus the packages the engine uses (yt-dlp, requests, numpy, Pillow and what they depend on). Also unchanged.
 
-SHA-256 hashes (1.1.0 and 1.1.1 use the same programs), so you can check your download:
+SHA-256 hashes (1.1.0 through 1.2.0 all use the same programs), so you can check your download:
 
 ```
 697f74ddb9841f442dffd178380eb4e5b55bb968527a38bb7e9436d60ae1e638  SHARDS.dll
@@ -34,7 +35,7 @@ b9989f24e63be74e72aa45fec10a114ce660b562e4303d5f296f4fc8ba7cc896  ffmpeg.exe  (F
 e820bf024efd2b56bb2b82791e6b6ddc7303f070f8e72cba7637482a8a906238  python313.dll
 ```
 
-What it connects to: YouTube to find and play songs (through yt-dlp), the playlist pages of the sites you paste links from (Deezer through its public API), and SoundCloud when you play SoundCloud songs. If you set up the optional Spotify login it also uses the Spotify Web API, but only to read your library. It never changes anything on your account. Your settings and saved songs are kept in `%LOCALAPPDATA%\SHARDS`.
+What it connects to: YouTube to find and play songs (through yt-dlp), the playlist pages of the sites you paste links from (Deezer through its public API), and SoundCloud when you play SoundCloud songs or when YouTube doesn't have a song. If you set up the optional Spotify login it also uses the Spotify Web API, but only to read your library. It never changes anything on your account. Your settings and saved songs are kept in `%LOCALAPPDATA%\SHARDS`.
 
 ## Building it yourself
 

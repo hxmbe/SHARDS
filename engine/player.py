@@ -137,22 +137,77 @@ class Resolver:
                 self.log.warning("couldn't play %s: %s", track.get("page"), e)
                 return None
         key = track.get("yt") or self.cache.get(track.get("id") or "")
+        if isinstance(key, str) and key.startswith("sc:"):            # found on SoundCloud before
+            src = self._resolve({"page": key[3:]})
+            if src:
+                return src
+            key = None
+        info = None
         try:
             with self._ydl() as ydl:
                 if key:
-                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={key}", download=False)
-                else:
+                    try:
+                        info = ydl.extract_info(f"https://www.youtube.com/watch?v={key}", download=False)
+                    except Exception as e:                            # video taken down: look again
+                        self.log.info("YouTube video %s is gone (%s), searching again", key, e)
+                        info = None
+                if not info and (track.get("title") or "").strip():
                     info = self._search_best(ydl, track)
-                    if not info:
-                        return None
-                    if track.get("id"):
-                        with self.lock:
-                            self.cache[track["id"]] = info["id"]
-                            self.cache_path.write_text(json.dumps(self.cache), encoding="utf-8")
-                return {"url": info["url"], "headers": info.get("http_headers") or {}}
+                    if info and track.get("id"):
+                        self._remember(track["id"], info["id"])
         except Exception as e:
             self.log.warning("resolve failed for %s - %s: %s", track.get("artist"), track.get("title"), e)
+        if info:
+            return {"url": info["url"], "headers": info.get("http_headers") or {}}
+        return self._soundcloud(track)
+
+    def _remember(self, song_id: str, where: str):
+        with self.lock:
+            self.cache[song_id] = where
+            self.cache_path.write_text(json.dumps(self.cache), encoding="utf-8")
+
+    def _soundcloud(self, track: dict) -> dict | None:
+        """Backup when YouTube doesn't have the song (taken down, region locked, small bands).
+        Strict: the title has to match, plus the artist or the length, so it never plays a random song."""
+        import re
+        import yt_dlp
+        title, artist = (track.get("title") or "").strip(), (track.get("artist") or "").strip()
+        if not title:
             return None
+        norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+        t, a, want = norm(title), norm(artist), track.get("duration") or 0
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True,
+                                   "skip_download": True}) as ydl:
+                res = ydl.extract_info(f"scsearch8:{artist} {title}", download=False)
+        except Exception as e:
+            self.log.info("SoundCloud search failed for %s - %s: %s", artist, title, e)
+            return None
+        best, best_score = None, -1e9
+        for e in res.get("entries") or []:
+            if not e or not e.get("webpage_url"):
+                continue
+            et, up, d = norm(e.get("title") or ""), norm(e.get("uploader") or ""), e.get("duration") or 0
+            if t not in et:
+                continue
+            artist_ok = bool(a) and (a in et or a in up or up in a)
+            length_ok = bool(want and d) and abs(d - want) <= 8
+            if not (artist_ok or length_ok):
+                continue
+            s = (3 if artist_ok else 0) + (3 if length_ok else 0) - (abs(d - want) / 10 if want and d else 0)
+            for bad in ("remix", "cover", "live", "nightcore", "slowed", "sped up", "mix)"):
+                if bad in et and bad not in t:
+                    s -= 4
+            if s > best_score:
+                best, best_score = e, s
+        if not best:
+            self.log.info("not on YouTube or SoundCloud: %s - %s", artist, title)
+            return None
+        self.log.info("YouTube didn't have %s - %s, playing it from SoundCloud", artist, title)
+        src = self._resolve({"page": best["webpage_url"]})
+        if src and track.get("id"):
+            self._remember(track["id"], "sc:" + best["webpage_url"])
+        return src
 
     @staticmethod
     def _queries(track: dict) -> list[str]:
@@ -258,7 +313,7 @@ class Resolver:
         k = track.get("yt") or self.cache.get(track.get("id") or "")
         if isinstance(k, dict):
             k = k.get("id")
-        if k:
+        if k and not str(k).startswith("sc:"):
             return k
         hits = self.search(f"{track.get('artist', '')} {track.get('title', '')}", 1)
         return hits[0]["yt"] if hits else ""

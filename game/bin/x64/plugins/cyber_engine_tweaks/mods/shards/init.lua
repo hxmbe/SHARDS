@@ -54,6 +54,10 @@ local VR = {
     combatUntil = 0,      -- "on a call" stays true this long after the last call signal (no flicker)
     pausedForCall = false,
     onSettings = false, -- SHARDS is showing the Settings tab
+    lastStation = nil,  -- name of the SHARDS station last played (main one or a playlist station)
+    nameWhenOpened = nil, -- which SHARDS station was on when the radio list opened
+    popKey = "",        -- last song the "now playing" popup was shown for
+    copiedAt = -100,    -- when "Copy debug info" was pressed
 }
 
 -- Tunable levels (saved to settings.json). Volumes are fractions of your radio volume.
@@ -71,6 +75,7 @@ VR.cfg = {
     race = 0.15,        -- during street races (the game's race music)
     combat = 0.5,       -- in combat (the game's combat music)
     unlock = true,      -- the radio (Z) works everywhere: missions, scenes, races and rides can't lock it
+    popup = true,       -- show "Now playing" on screen when the song changes
     ver = 2,            -- settings version (2: softer dialogue dip, longer hold)
 }
 
@@ -78,6 +83,9 @@ VR.cfg = {
 local SETTINGS = {
     { key = "headphones", name = "Headphones", page = "Keep playing everywhere", desc = "Keep playing in missions and scenes",
       group = "play", long = "Music keeps playing everywhere: missions, scenes, clubs, menus. It just gets quieter or muffled. Turn off to let the game cut it like a normal radio.",
+      opts = { { true, "ON" }, { false, "OFF" } } },
+    { key = "popup", name = "Song popup", page = "Now playing popup", desc = "Show the song when it changes",
+      group = "play", long = "Shows the song name and artist on screen for a few seconds when a new song starts.",
       opts = { { true, "ON" }, { false, "OFF" } } },
     { key = "calls", name = "Phone calls", desc = "What music does on a call",
       group = "talk", long = "During holocalls: stay quietly underneath (Dip), pause until the call ends (Pause), or do nothing (Ignore).",
@@ -156,15 +164,42 @@ local function radioExt()
     return nil
 end
 
+-- SHARDS stations: the main one, plus one per playlist (RadioExt folders the engine names SHARDS_1, SHARDS_2...).
+local function isOurRadio(r)
+    return r ~= nil and (r.name == VR.station or (type(r.path) == "string" and r.path:sub(1, 7) == "SHARDS_"))
+end
+
+function VR.isOurs(name)
+    if name == VR.station then return true end
+    local rx = radioExt()
+    if not rx then return false end
+    return isOurRadio(rx.radioManager:getRadioByName(name))
+end
+
+local function activeOurs()
+    local rx = radioExt()
+    if not rx then return nil end
+    for _, r in pairs(rx.radioManager.radios or {}) do
+        if isOurRadio(r) and r.channels ~= nil and r.channels[-1] == true then return r end
+    end
+    return nil
+end
+
+-- The SHARDS station that's on, else the one played last, else 100.7 SHARDS.
 function VR.ourStation()
     local rx = radioExt()
     if not rx then return nil end
+    local r = activeOurs()
+    if r then return r end
+    if VR.lastStation then
+        r = rx.radioManager:getRadioByName(VR.lastStation)
+        if isOurRadio(r) then return r end
+    end
     return rx.radioManager:getRadioByName(VR.station)
 end
 
 function VR.ourStationActive()
-    local r = VR.ourStation()
-    return r ~= nil and r.channels ~= nil and r.channels[-1] == true
+    return activeOurs() ~= nil
 end
 
 -- Tune the car radio / Radioport to SHARDS (same steps as picking it in the radio list).
@@ -582,6 +617,8 @@ registerForEvent("onInit", function()
             VR.popupOpen = true
             VR.popupOpenedAt = VR.clock
             VR.activeWhenOpened = VR.ourStationActive() or (VR.clock - VR.lastActive) < 1.0
+            local r = activeOurs()
+            VR.nameWhenOpened = r and r.name or (VR.activeWhenOpened and VR.lastStation) or nil
         end)
     end)
     pcall(function() Observe("VehicleRadioPopupGameController", "OnClose", popupClosed) end)
@@ -595,12 +632,16 @@ registerForEvent("onInit", function()
             if not IsDefined(this.selectedItem) then return end
             local ok, name = pcall(function() return this.selectedItem:GetStationData().record:DisplayName() end)
             if not ok then return end
-            if name ~= VR.station then          -- switched away (or "no station"): headphones off
+            if not VR.isOurs(name) then         -- switched away (or "no station"): headphones off
                 VR.activeWhenOpened = false
                 VR.want = false
                 return
             end
             VR.want = true
+            local before = activeOurs()
+            local beforeName = before and before.name or VR.nameWhenOpened
+            VR.lastStation = name
+            if beforeName ~= name then return end   -- another SHARDS station: the engine switches playlists
             local s = VR.state or {}
             local wasPlaying = VR.ourStationActive() or VR.activeWhenOpened
             if wasPlaying and VR.cooldown <= 0 and not s.loading and (tonumber(s.position) or 0) >= 3 then
@@ -696,6 +737,72 @@ function VR.buildNativeSettings()
     return true
 end
 
+-- ------------------------------------------------------------------ "Now playing" popup
+local function screenMessage(text, secs)
+    local ok = pcall(function()
+        local msg = SimpleScreenMessage.new()
+        msg.message = text
+        msg.duration = secs
+        msg.isShown = true
+        pcall(function() msg.type = SimpleMessageType.Neutral end)
+        local defs = GetAllBlackboardDefs().UI_Notifications
+        Game.GetBlackboardSystem():Get(defs):SetVariant(defs.OnscreenMessage, ToVariant(msg), true)
+    end)
+    return ok
+end
+
+local function songPopup(s)
+    local t = (s and s.track) or {}
+    local title = t.title or ""
+    if title == "" or not s.playing or s.loading then return end
+    local key = title .. "|" .. (t.artist or "")
+    if key == VR.popKey then return end
+    VR.popKey = key                      -- once per song, even if it can't be shown right now
+    if not VR.cfg.popup or VR.popupOpen or not VR.ourStationActive() then return end
+    local ok, playing = pcall(inGame)
+    if not ok or not playing then return end
+    local artist = t.artist or ""
+    screenMessage("Now playing: " .. title .. (artist ~= "" and ("  -  " .. artist) or ""), 4.0)
+end
+
+-- ------------------------------------------------------------------ debug info for bug reports
+local function debugInfo()
+    local L = {}
+    local function add(k, v) L[#L + 1] = k .. ": " .. tostring(v) end
+    L[1] = "SHARDS debug info"
+    pcall(function() add("CET", GetVersion()) end)
+    pcall(function() add("Game", Game.GetSystemRequestsHandler():GetGameVersion()) end)
+    add("RadioExt", radioExt() and "found" or "NOT FOUND")
+    add("SHARDS bridge (redscript)", VR.bridge() and "found" or "NOT FOUND")
+    add("Native Settings", GetMod("nativeSettings") and "found" or "not installed")
+    add("Engine running", VR.engineDown() and "NO" or "yes")
+    add("Seconds since engine update", string.format("%.0f", VR.clock - VR.stateAt))
+    local names = {}
+    local rx = radioExt()
+    if rx then for _, r in pairs(rx.radioManager.radios or {}) do if isOurRadio(r) then names[#names + 1] = r.name end end end
+    add("SHARDS stations", #names > 0 and table.concat(names, ", ") or "none")
+    add("Station on", (activeOurs() or {}).name or "none")
+    local s = VR.state or {}
+    add("Playing", tostring(s.playing) .. " / loading " .. tostring(s.loading) .. " / " .. tostring(s.label or "-"))
+    add("Status", s.status or "")
+    add("Spotify login", s.connected and "yes" or "no")
+    add("Links", #(s.links or {}))
+    local f = io.open("debug.txt", "r")
+    if f then
+        L[#L + 1] = "----- engine -----"
+        L[#L + 1] = f:read("*a") or ""
+        f:close()
+    else
+        L[#L + 1] = "(no debug.txt from the engine: it has never started from this folder)"
+    end
+    return table.concat(L, "\n")
+end
+
+local function copyDebug()
+    local ok = pcall(function() ImGui.SetClipboardText(debugInfo()) end)
+    VR.copiedAt = ok and VR.clock or -100
+end
+
 -- ------------------------------------------------------------------ CET overlay window
 VR.overlay = false
 registerForEvent("onOverlayOpen", function() VR.overlay = true end)
@@ -710,6 +817,9 @@ registerForEvent("onDraw", function()
         if VR.engineDown() then
             ImGui.TextColored(1, 0.35, 0.35, 1, "The SHARDS music engine isn't running.")
             ImGui.TextWrapped("Check that red4ext\\plugins\\SHARDS is in your game folder and that your antivirus didn't remove anything. Details are in %LOCALAPPDATA%\\SHARDS\\shards.log and engine_output.txt.")
+            if ImGui.Button("Copy debug info##down") then copyDebug() end
+            ImGui.SameLine()
+            ImGui.TextDisabled("then paste it in a comment on the Nexus page")
         end
         ImGui.Text((s.playing and "Playing: " or "Paused: ") .. tostring(s.label or "-"))
         if ImGui.Button("Open SHARDS") then VR.open() end
@@ -785,6 +895,14 @@ registerForEvent("onDraw", function()
         local h, ch4 = ImGui.SliderFloat("Stay down between lines", VR.cfg.hold, 1.0, 10.0, "%.1f s")
         if ch4 then VR.cfg.hold = h; syncNative("hold"); saveSettings() end
         ImGui.TextDisabled("Also in Esc > Settings > Mods > SHARDS")
+        ImGui.Separator()
+        if ImGui.Button("Copy debug info") then copyDebug() end
+        ImGui.SameLine()
+        if VR.clock - VR.copiedAt < 3 then
+            ImGui.Text("Copied. Paste it (Ctrl+V) in your bug report.")
+        else
+            ImGui.TextDisabled("For bug reports: versions, folders and the engine log")
+        end
     end
     ImGui.End()
 end)
@@ -827,6 +945,8 @@ registerForEvent("onUpdate", function(dt)
     local ok, lvl, why = pcall(duckTarget)
     if ok then VR.target, VR.why = lvl, why end
     if not VR.popupOpen and VR.ourStationActive() then VR.lastActive = VR.clock end
+    local on = activeOurs()
+    if on then VR.lastStation = on.name end
 
     local s = readJson("state.json")
     if s and s.seq ~= VR.stateSeq then
@@ -836,6 +956,7 @@ registerForEvent("onUpdate", function(dt)
         VR.state = s
         applyLabel(s.label)
         pushNow(s)
+        songPopup(s)
     end
     if VR.engineDown() and not VR.downShown and VR.bridge() then
         VR.downShown = true   -- instead of "Loading..." forever, say what's wrong
