@@ -14,9 +14,25 @@ import traceback
 from ctypes import wintypes
 from pathlib import Path
 
-ENGINE = Path(__file__).resolve().parent
+ENGINE = Path(os.path.abspath(__file__)).parent     # not resolve(): mod managers (MO2) map files in from elsewhere
 PLUGIN = ENGINE.parent
-GAME = PLUGIN.parents[2]
+
+
+def _game_dir() -> Path:
+    """The game folder, taken from the running Cyberpunk2077.exe (<game>/bin/x64/Cyberpunk2077.exe).
+    The plugin's own location isn't reliable: MO2 and similar tools keep mod files in their own folders."""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.WinDLL("kernel32").GetModuleFileNameW(None, buf, len(buf))
+        exe = Path(buf.value[:n])
+        if exe.name.lower() == "cyberpunk2077.exe":
+            return exe.parents[2]
+    except Exception:
+        pass
+    return PLUGIN.parents[2]
+
+
+GAME = _game_dir()
 DATA = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "SHARDS"
 
 
@@ -82,6 +98,7 @@ def run():
     # The game has no console: send stray prints to a file instead of nowhere.
     out = open(DATA / "engine_output.txt", "w", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = out
+    print(f"game folder: {GAME}\nplugin folder: {PLUGIN}\nffmpeg found: {ff.exists()}", flush=True)
     sys.argv = [str(ENGINE / "vradio.py")]
     sys.path.insert(0, str(ENGINE))
     try:

@@ -21,6 +21,8 @@ local VR = {
     cmds = {},
     stateSeq = -1,
     state = nil,
+    stateAt = 0,        -- VR.clock when the engine last wrote state.json (it beats every ~3 s)
+    downShown = false,  -- "engine isn't running" message is on screen
     viewSeq = -1,
     view = nil,
     viewKind = "",
@@ -235,6 +237,12 @@ local function pushNow(s)
             pcall(function() b:SetArt(a.key, a.px or "", tonumber(a.n) or 32) end)
         end
     end
+end
+
+-- The engine rewrites state.json at least every 3 s. Give it time to start with the game, then
+-- if it's gone quiet for 15 s it isn't running (blocked, missing files, mod manager trouble).
+function VR.engineDown()
+    return VR.clock > 45 and VR.clock - VR.stateAt > 15
 end
 
 local function pushView(v)
@@ -699,6 +707,10 @@ registerForEvent("onDraw", function()
     if not VR.overlay then return end
     if ImGui.Begin("SHARDS") then
         local s = VR.state or {}
+        if VR.engineDown() then
+            ImGui.TextColored(1, 0.35, 0.35, 1, "The SHARDS music engine isn't running.")
+            ImGui.TextWrapped("Check that red4ext\\plugins\\SHARDS is in your game folder and that your antivirus didn't remove anything. Details are in %LOCALAPPDATA%\\SHARDS\\shards.log and engine_output.txt.")
+        end
         ImGui.Text((s.playing and "Playing: " or "Paused: ") .. tostring(s.label or "-"))
         if ImGui.Button("Open SHARDS") then VR.open() end
         ImGui.SameLine()
@@ -818,13 +830,19 @@ registerForEvent("onUpdate", function(dt)
 
     local s = readJson("state.json")
     if s and s.seq ~= VR.stateSeq then
+        VR.stateAt = VR.clock
+        if VR.downShown then VR.downShown = false; VR.viewSeq = -1 end   -- engine is back: show the real list again
         VR.stateSeq = s.seq
         VR.state = s
         applyLabel(s.label)
         pushNow(s)
     end
+    if VR.engineDown() and not VR.downShown and VR.bridge() then
+        VR.downShown = true   -- instead of "Loading..." forever, say what's wrong
+        pushView({ kind = "info", message = "The SHARDS music engine isn't running. Open the CET overlay (~) for details." })
+    end
     local v = readJson("view.json")
-    if v and v.seq ~= VR.viewSeq then
+    if v and v.seq ~= VR.viewSeq and not VR.downShown then
         VR.viewSeq = v.seq
         VR.view = v
         pushView(v)

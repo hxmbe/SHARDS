@@ -29,7 +29,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(os.path.abspath(__file__)).parent
 sys.path.insert(0, str(APP_DIR))
 from player import Player, Resolver  # noqa: E402
 import sources  # noqa: E402
@@ -156,6 +156,8 @@ class Station:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.mod_dir = Path(cfg["cet_mod_dir"])
+        log.info("talking to the CET window in %s (exists: %s)", self.mod_dir, self.mod_dir.exists())
+        self.mod_dir.mkdir(parents=True, exist_ok=True)
         self.spotify = Spotify(cfg["spotify_client_id"], cfg["spotify_redirect"], DATA_DIR / "tokens.json", log)
         self.resolver = Resolver(DATA_DIR / "yt_cache.json", log)
         self.encoder = Encoder(cfg)
@@ -692,6 +694,8 @@ class Station:
         self._art_tick(self.player.current)
         if self.player.playing and now - self.last_state > 0.5:
             self.dirty = True   # keeps position fresh for the device's progress bar
+        elif now - self.last_state > 3.0:
+            self.dirty = True   # heartbeat: lets the game see the engine is alive even when idle
         if self.dirty:
             self.dirty = False
             self.last_state = now
