@@ -8,6 +8,7 @@ radio stream never drops.
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import subprocess
@@ -18,9 +19,10 @@ from pathlib import Path
 
 RATE, CH, BPS = 48000, 2, 4           # float32 stereo 48 kHz
 FRAME_BYTES = CH * BPS
-CHUNK_SEC = 0.02
+CHUNK_SEC = 0.04                      # the audio clock hands over 40 ms at a time
 READY_MAX_AGE = 45 * 60               # YouTube stream links expire after a few hours; stay well inside that
 NO_WINDOW = 0x08000000
+LOW = 0x00004000                      # BELOW_NORMAL_PRIORITY_CLASS: helpers that are never in a hurry
 
 
 class Muffler:
@@ -51,15 +53,22 @@ class Muffler:
             h[i] = y0
             x2, x1, y2, y1 = x1, x0, y1, y0
         self.h = h
+        self.H: dict[int, object] = {}       # filter spectrum per FFT size
         self.tail = np.zeros((self.TAPS - 1, CH))
         self.mix = 0.0       # 0 = clear, 1 = fully muffled
         self.target = 0.0
 
     def _filter(self, x):
+        """Same result as np.convolve(buf, h, "valid") per channel, done with one FFT (much cheaper)."""
         np = self.np
         buf = np.concatenate([self.tail, x])
         self.tail = buf[-(self.TAPS - 1):]
-        return np.stack([np.convolve(buf[:, c], self.h, "valid") for c in range(CH)], axis=1)
+        size = 1 << (len(buf) + self.TAPS - 2).bit_length()
+        H = self.H.get(size)
+        if H is None:
+            H = self.H[size] = np.fft.rfft(self.h, size)[:, None]
+        y = np.fft.irfft(np.fft.rfft(buf, size, axis=0) * H, size, axis=0)
+        return y[self.TAPS - 1:self.TAPS - 1 + len(x)]
 
     def process(self, data: bytes) -> bytes:
         np = self.np
@@ -164,7 +173,12 @@ class Resolver:
     def _remember(self, song_id: str, where: str):
         with self.lock:
             self.cache[song_id] = where
-            self.cache_path.write_text(json.dumps(self.cache), encoding="utf-8")
+            try:       # write-then-rename: a crash mid-write can't wipe every song already looked up
+                tmp = self.cache_path.with_name(self.cache_path.name + ".tmp")
+                tmp.write_text(json.dumps(self.cache), encoding="utf-8")
+                os.replace(tmp, self.cache_path)
+            except OSError as e:
+                self.log.warning("couldn't save the song lookup cache: %s", e)
 
     def _soundcloud(self, track: dict) -> dict | None:
         """Backup when YouTube doesn't have the song (taken down, region locked, small bands).
@@ -357,7 +371,8 @@ class Decoder:
         args += ["-i", local or "pipe:0", "-vn", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
                  "-f", "f32le", "-ar", str(RATE), "-ac", str(CH), "pipe:1"]
         self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     stdin=subprocess.DEVNULL if local else subprocess.PIPE, creationflags=NO_WINDOW)
+                                     stdin=subprocess.DEVNULL if local else subprocess.PIPE,
+                                     creationflags=NO_WINDOW | LOW)    # 4 s ahead: it can wait for the game
         if not local:
             threading.Thread(target=self._download_hls if src.get("hls") else self._download,
                              daemon=True, name="download").start()
@@ -459,10 +474,12 @@ class Decoder:
             if msg and not self.killed:
                 self.log.warning("ffmpeg: %s", msg[:300])
 
+    LIMIT = RATE * FRAME_BYTES * 4      # keep up to ~4 s decoded ahead; ffmpeg waits otherwise
+
     def _read(self):
-        limit = RATE * FRAME_BYTES * 4  # keep up to ~4 s decoded ahead; ffmpeg waits otherwise
+        limit = self.LIMIT
         while True:
-            data = self.proc.stdout.read(16384)
+            data = self.proc.stdout.read(65536)
             with self.cond:
                 if not data:
                     self.eof = True
@@ -486,7 +503,8 @@ class Decoder:
                 else:
                     out += b
             self.buffered -= len(out)
-            self.cond.notify_all()
+            if self.buffered < self.LIMIT // 2:   # wake the reader only when it has real work to do
+                self.cond.notify_all()
         return bytes(out)
 
     @property
@@ -519,6 +537,7 @@ class Player:
         self.output = None            # callable(bytes) -> None, set by the stream pipeline
         self.gen = 0                  # bumps on every song change so stale loads are dropped
         self.hold = True              # True while the game isn't listening: songs wait instead of playing into nothing
+        self.wake = threading.Event() # wakes the audio clock when the game tunes in
         self.repeat_one = False       # repeat the current song
         self.shuffle = False          # play the list in random order
         self.unshuffled: list[dict] | None = None   # the list's real order, kept while shuffled
@@ -530,6 +549,11 @@ class Player:
             self.log.warning("muffle effect unavailable: %s", e)
             self.muffler = None
         threading.Thread(target=self._feed, daemon=True, name="feeder").start()
+
+    def set_hold(self, on: bool):
+        self.hold = on
+        if not on:
+            self.wake.set()
 
     def set_muffle(self, on: bool):
         if self.muffler:
@@ -707,11 +731,18 @@ class Player:
             self.resolver.prepare(t)
 
     def _feed(self):
-        """Real-time clock: every 20 ms hand the stream exactly 20 ms of audio (song or silence)."""
+        """Real-time clock: every 40 ms hand the stream exactly 40 ms of audio (song or silence)."""
         chunk = int(RATE * CHUNK_SEC) * FRAME_BYTES
         silence = bytes(chunk)
         t_next = time.perf_counter()
         while True:
+            if self.hold:
+                # Nobody is listening (radio off, other station, no car): nothing to clock out.
+                # Sleep until the game tunes in instead of waking 50 times a second for nothing.
+                self.wake.wait(1.0)
+                self.wake.clear()
+                t_next = time.perf_counter()
+                continue
             t_next += CHUNK_SEC
             data = silence
             advance_song = False
@@ -720,7 +751,7 @@ class Player:
                 if dec and self.playing and not self.hold:
                     got = dec.take(chunk)
                     if got:
-                        data = got + silence[len(got):]
+                        data = got if len(got) == chunk else got + silence[len(got):]
                         self.position += len(got) / (RATE * FRAME_BYTES)
                     elif dec.finished:
                         advance_song = True

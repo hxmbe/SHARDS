@@ -27,7 +27,7 @@ Since the mod comes with programs, Nexus holds new uploads for a manual check, a
 - **ffmpeg.exe** is the normal FFmpeg Windows build from BtbN/FFmpeg-Builds (GPLv3). I didn't change it. It turns the audio into the stream the radio plays.
 - **runtime/** is Python 3.13 copied from the official python.org install, plus the packages the engine uses (yt-dlp, requests, numpy, Pillow and what they depend on). Also unchanged.
 
-SHA-256 hashes (1.1.0 through 1.2.0 all use the same programs), so you can check your download:
+SHA-256 hashes (1.1.0 through 1.2.1 all use the same programs), so you can check your download:
 
 ```
 697f74ddb9841f442dffd178380eb4e5b55bb968527a38bb7e9436d60ae1e638  SHARDS.dll

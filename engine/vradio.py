@@ -40,9 +40,11 @@ from spotify_lib import Spotify  # noqa: E402
 DATA_DIR = Path(os.environ.get("SHARDS_DATA") or APP_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 GAME_DIR = Path(os.environ["SHARDS_GAME"]) if os.environ.get("SHARDS_GAME") else None
+CET_MODS = GAME_DIR / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" if GAME_DIR else None
+LUA_MARK = "SHARDS: in-game side of the SHARDS music player"   # first line of our init.lua
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -72,13 +74,33 @@ def load_config() -> dict:
         except Exception as e:
             log.error("config.json unreadable (%s); using defaults", e)
     if GAME_DIR:     # running inside the game: always talk to this game's copy of the mod
-        cfg["cet_mod_dir"] = str(GAME_DIR / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" / "shards")
+        cfg["cet_mod_dir"] = str(CET_MODS / "shards")
     bundled = os.environ.get("SHARDS_FFMPEG")
     if bundled and Path(bundled).exists():
         cfg["ffmpeg"] = bundled
     if not cfg["ffmpeg"]:
         cfg["ffmpeg"] = shutil.which("ffmpeg") or "ffmpeg"
     return cfg
+
+
+def find_window(default: Path) -> Path | None:
+    """The CET folder of the SHARDS window. Normally mods/shards, but people rename it ("shards-1.2.0",
+    "SHARDS (2)") when unzipping by hand, so any mods folder whose init.lua is ours counts."""
+    if (default / "init.lua").is_file():
+        return default
+    mods = default.parent
+    try:
+        subs = sorted((d for d in mods.iterdir() if d.is_dir()), key=lambda d: d.name.lower() != "shards")
+    except OSError:
+        return None
+    for d in subs:
+        try:
+            with open(d / "init.lua", encoding="utf-8", errors="replace") as f:
+                if LUA_MARK in f.read(400):
+                    return d
+        except OSError:
+            continue
+    return None
 
 
 def atomic_write(path: Path, data: dict) -> None:
@@ -157,9 +179,14 @@ class Encoder:
 class Station:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.mod_dir = Path(cfg["cet_mod_dir"])
-        log.info("talking to the CET window in %s (exists: %s)", self.mod_dir, self.mod_dir.exists())
-        self.mod_dir.mkdir(parents=True, exist_ok=True)
+        self.mod_default = Path(cfg["cet_mod_dir"])
+        self.mod_dir = self.mod_default
+        self.window_ok = False        # found the SHARDS window's CET folder (else: music only, no buttons)
+        self.window_checked = 0.0
+        self.wlock = threading.Lock()
+        self.write_warned = False
+        self.dirty = True
+        self._locate_window(first=True)
         self.spotify = Spotify(cfg["spotify_client_id"], cfg["spotify_redirect"], DATA_DIR / "tokens.json", log)
         self.resolver = Resolver(DATA_DIR / "yt_cache.json", log)
         self.encoder = Encoder(cfg)
@@ -212,12 +239,71 @@ class Station:
         except Exception:
             self.saved = []
         self.links: list[dict] = self._load_links()   # playlists added by pasting a share link
-        (self.mod_dir / "cmd.json").unlink(missing_ok=True)  # never replay old button presses
+        if self.window_ok:
+            try:
+                (self.mod_dir / "cmd.json").unlink(missing_ok=True)  # never replay old button presses
+            except OSError:
+                pass
+        self.cmd_sig = None           # (mtime, size) of cmd.json when last read
         self.started = time.monotonic()
         self.last_debug = 0.0
+        self.last_debug_text = ""
+        self.last_cmd_at = 0.0        # when the window last sent a button press (polls faster for a while)
         self.stations_sig = None
         self.tuned: str | None = None  # playlist station the game last tuned in to (None = 100.7 SHARDS)
         self._sync_stations()
+        threading.Thread(target=self._warm_up, daemon=True, name="warm-up").start()
+
+    @staticmethod
+    def _warm_up():
+        """Load the YouTube library early (about a second of work) while the game is still loading,
+        so the first song or search isn't slowed down by it."""
+        time.sleep(4.0)
+        try:
+            import yt_dlp  # noqa: F401
+            from yt_dlp.extractor import youtube  # noqa: F401
+        except Exception as e:
+            log.warning("YouTube library didn't load: %s", e)
+
+    # ---------------------------------------------------------------- the CET window's folder
+    def _locate_window(self, first: bool = False):
+        self.window_checked = time.monotonic()
+        found = find_window(self.mod_default)
+        if found:
+            if not self.window_ok or found != self.mod_dir:
+                self.mod_dir, self.window_ok = found, True
+                note = "" if found == self.mod_default else " (renamed folder; works, but 'shards' is the usual name)"
+                log.info("talking to the CET window in %s%s", found, note)
+                self.dirty = True
+            return
+        if first or self.window_ok:
+            mods = self.mod_default.parent
+            try:
+                there = sorted(d.name for d in mods.iterdir() if d.is_dir())
+                seen = f"CET mods folder has: {', '.join(there[:40]) or 'nothing'}"
+            except OSError as e:
+                seen = f"CET mods folder can't be read ({e.__class__.__name__})"
+            log.warning("can't find the SHARDS window: no %s. %s. Music still plays; the SHARDS window and its "
+                        "buttons won't work until bin\\x64\\plugins\\cyber_engine_tweaks\\mods\\shards\\init.lua is "
+                        "installed in this game folder. Looking again every 10 s.", self.mod_default / "init.lua", seen)
+        self.window_ok = False
+
+    def _wwrite(self, name: str, data) -> None:
+        """Write one of the window's files (state/view/art), only into a real SHARDS window folder.
+        Overwritten in place (10x cheaper than write-and-rename on Windows): the game reads it as JSON
+        and a half-written file never parses, so it simply picks it up on its next check."""
+        if not self.window_ok:
+            return
+        text = json.dumps(data, ensure_ascii=True)
+        try:
+            with self.wlock:      # two threads writing view.json at once would interleave
+                with open(self.mod_dir / name, "w", encoding="utf-8") as f:
+                    f.write(text)
+        except OSError as e:
+            if not self.write_warned:      # say it once, it'd repeat every tick
+                self.write_warned = True
+                log.warning("can't write %s in the SHARDS window folder %s (%s). Antivirus or folder "
+                            "permissions may be blocking the game from writing there.", name, self.mod_dir, e)
 
     # ---------------------------------------------------------------- saved songs (the in-game playlist)
     @staticmethod
@@ -260,7 +346,7 @@ class Station:
             if not self.live:
                 self.encoder.start()
                 self.live = True
-                self.player.hold = False
+                self.player.set_hold(False)
                 log.info("LIVE")
                 if not switch:
                     threading.Thread(target=self._autoplay, daemon=True).start()
@@ -297,7 +383,7 @@ class Station:
         """Write a RadioExt station for each playlist (100.8, 100.9...). RadioExt reads them when the
         game starts, so new ones show up in the radio list after a restart."""
         try:
-            radios = self.mod_dir.parent / "radioExt" / "radios"
+            radios = self.mod_default.parent / "radioExt" / "radios"
             if not radios.is_dir():
                 return
             lists = self._station_lists()
@@ -353,8 +439,8 @@ class Station:
             f"engine {VERSION}, Python {sys.version.split()[0]}",
             f"engine folder: {APP_DIR}",
             f"data folder: {DATA_DIR}",
-            f"CET folder: {self.mod_dir}",
-            f"running for: {up // 60} min {up % 60} s",
+            f"CET folder: {self.mod_dir}" + ("" if self.window_ok else "  (NOT FOUND: the SHARDS window can't talk to the engine)"),
+            f"running for: {up // 60} min",
             f"stream: {'live' if self.live else 'idle'}, {self.listeners} listening, encoder {'on' if self.encoder.running else 'off'}",
             f"spotify login: {'yes' if self.spotify.connected else 'no'}",
             "links: " + ("; ".join(f"{x.get('name')} ({x.get('kind', 'spotify')}, {x.get('count')})" for x in self.links) or "none"),
@@ -369,7 +455,15 @@ class Station:
         cid = self.spotify.client_id or ""
         if len(cid) >= 8:
             text = text.replace(cid, "[hidden]")      # older logs may still have it
-        (self.mod_dir / "debug.txt").write_text(text, encoding="utf-8")
+        if text == self.last_debug_text:
+            return                                    # nothing new: no disk write
+        self.last_debug_text = text
+        # Also kept next to shards.log, so it can be sent even when the window folder is missing.
+        for d in ([self.mod_dir] if self.window_ok else []) + [DATA_DIR]:
+            try:
+                (d / "debug.txt").write_text(text, encoding="utf-8")
+            except OSError as e:
+                log.debug("debug.txt in %s: %s", d, e)
 
     def _autoplay(self):
         p = self.player
@@ -542,7 +636,7 @@ class Station:
             row["thumb"] = self.thumbs.get(self._thumb_key(t), "")
             slim.append(row)
         self._want_thumbs(offset)
-        atomic_write(self.mod_dir / "view.json", {"seq": self.view_seq, **self.view_meta, "offset": offset,
+        self._wwrite("view.json", {"seq": self.view_seq, **self.view_meta, "offset": offset,
                                                    "total": len(self.view_items), "items": slim})
 
     # ---------------------------------------------------------------- commands from the game
@@ -773,12 +867,23 @@ class Station:
         self.changed()
 
     def poll_cmds(self):
+        if not self.window_ok:
+            return
         path = self.mod_dir / "cmd.json"
         try:
+            stt = os.stat(path)
+        except OSError:
+            return
+        sig = (stt.st_mtime_ns, stt.st_size)
+        if sig == self.cmd_sig:
+            return            # unchanged since last read: one stat call, no file read
+        try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            mtime = path.stat().st_mtime
         except Exception:
-            return  # missing or half-written; try again next tick
+            return  # half-written; try again next tick (sig not stored, so it's read again)
+        self.cmd_sig = sig
+        self.last_cmd_at = time.monotonic()
+        mtime = stt.st_mtime
         epoch = data.get("epoch")
         cmds = sorted(data.get("cmds", []), key=lambda c: c.get("n", 0))
         if self.cmd_epoch is None and cmds:
@@ -806,7 +911,7 @@ class Station:
                     self.player.pause()
                     self.paused_by_tuneout = True
                 self.live = False
-                self.player.hold = True
+                self.player.set_hold(True)
                 self.encoder.stop()
                 log.info("IDLE")
             if self.live and not self.encoder.running:
@@ -819,15 +924,22 @@ class Station:
             self.status = ""
             self.dirty = True
         self._art_tick(self.player.current)
+        if not self.window_ok and now - self.window_checked > 10.0:
+            self._locate_window()
         if now - self.last_debug > 20.0:
             self.last_debug = now
+            if self.window_ok and not (self.mod_dir / "init.lua").is_file():
+                self._locate_window()            # folder moved or removed while the game runs
             self._sync_stations()
+            if self.thumbs_dirty:
+                self.thumbs_dirty = 0
+                atomic_write(self.thumbs_path, dict(self.thumbs))
             try:
                 self._write_debug()
             except Exception as e:
                 log.warning("couldn't write debug.txt: %s", e)
-        if self.player.playing and now - self.last_state > 0.5:
-            self.dirty = True   # keeps position fresh for the device's progress bar
+        if self.player.playing and now - self.last_state > 2.0:
+            self.dirty = True   # re-syncs the device's progress bar (it moves the bar on its own in between)
         elif now - self.last_state > 3.0:
             self.dirty = True   # heartbeat: lets the game see the engine is alive even when idle
         if self.dirty:
@@ -835,13 +947,16 @@ class Station:
             self.last_state = now
             self.state_seq += 1
             snap = self.player.snapshot()
-            atomic_write(self.mod_dir / "state.json", {
+            self._wwrite("state.json", {
                 "seq": self.state_seq, "label": label(snap["track"]) or self.status or "SHARDS",
                 "status": self.status, "connected": self.spotify.connected, "live": self.live,
                 "has_client": bool(self.spotify.client_id), "links": [{"id": x["id"], "name": x["name"], "count": x["count"], "kind": x.get("kind", "spotify")} for x in self.links], "redirect": self.cfg["spotify_redirect"],
                 "saved": self.is_saved(snap["track"]), "artkey": self.art_key, **snap})
 
-    # ---------------------------------------------------------------- cover art (drawn in-game as a pixel grid)
+    def interval(self) -> float:
+        """Main loop period: quick while the game listens or the window is in use, relaxed otherwise."""
+        return 0.1 if self.live or time.monotonic() - self.last_cmd_at < 30.0 else 0.25
+
     # ---------------------------------------------------------------- little row covers
     @staticmethod
     def _thumb_key(t: dict) -> str:
@@ -886,7 +1001,7 @@ class Station:
             if made:
                 while len(self.thumbs) > 8000:
                     self.thumbs.pop(next(iter(self.thumbs)))
-                atomic_write(self.thumbs_path, self.thumbs)
+                self.thumbs_dirty = 1         # saved by the main loop at most every 20 s (it's a big file)
         except Exception as e:
             log.warning("row covers: %s", e)
         finally:
@@ -927,7 +1042,7 @@ class Station:
                 [self.player.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
                  "-vf", f"crop='min(iw,ih)':'min(iw,ih)',scale={n}:{n}:flags=area",
                  "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
-                input=data, capture_output=True, timeout=15, creationflags=NO_WINDOW)
+                input=data, capture_output=True, timeout=15, creationflags=NO_WINDOW | 0x4000)
             if len(out.stdout) == n * n * 3:
                 return out.stdout.hex()
         except Exception as e:
@@ -953,7 +1068,7 @@ class Station:
                 self.art_cache.pop(next(iter(self.art_cache)))
         if key != self.art_want:
             return
-        atomic_write(self.mod_dir / "art.json", {"key": key, "n": ART_N, "px": px})
+        self._wwrite("art.json", {"key": key, "n": ART_N, "px": px})
         self.art_key = key
         self.dirty = True
 
@@ -1006,6 +1121,7 @@ def make_handler(st: Station):
                     if data:
                         self.wfile.write(data)
                         self.wfile.flush()
+                        time.sleep(0.06)    # send in ~60 ms batches, not one write per MP3 frame
             except (ConnectionError, OSError):
                 pass
             except Exception:
@@ -1033,18 +1149,28 @@ def main():
 
     try:
         server = ThreadingHTTPServer(("127.0.0.1", int(cfg["port"])), BaseHTTPRequestHandler)
-    except OSError:
-        log.info("SHARDS engine already running; exiting")
+    except OSError as e:
+        log.warning("can't use port %s (%s): another copy of SHARDS, or another program, is using it. "
+                    "SHARDS stays off for this game session.", cfg["port"], e)
         return
-    st = Station(cfg)
+    log.info("SHARDS engine %s starting (game folder: %s)", VERSION, GAME_DIR)
+    try:
+        st = Station(cfg)
+    except Exception:
+        log.exception("SHARDS engine couldn't start")
+        raise
     server.RequestHandlerClass = make_handler(st)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True, name="http").start()
     log.info("SHARDS ready on http://127.0.0.1:%s%s", cfg["port"], cfg["path"])
     try:
         while True:
-            st.tick()
-            time.sleep(0.1 if st.live else 0.5)
+            try:
+                st.tick()
+            except Exception:
+                log.exception("engine loop error")     # one bad tick must never stop the engine
+                time.sleep(1.0)
+            time.sleep(st.interval())
     except KeyboardInterrupt:
         pass
     finally:

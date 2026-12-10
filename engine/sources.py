@@ -250,7 +250,7 @@ class Folders:
     def _probe(self, p: Path) -> dict:
         try:
             r = subprocess.run([self.ffmpeg, "-hide_banner", "-i", str(p)], capture_output=True,
-                               timeout=10, creationflags=NO_WINDOW)
+                               timeout=10, creationflags=NO_WINDOW | 0x4000)   # below normal priority
             err = r.stderr.decode("utf-8", "replace")
         except Exception:
             return {}
@@ -313,7 +313,7 @@ class Folders:
             try:
                 r = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(f), "-an",
                                     "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
-                                   capture_output=True, timeout=10, creationflags=NO_WINDOW)
+                                   capture_output=True, timeout=10, creationflags=NO_WINDOW | 0x4000)
                 if len(r.stdout) > 500:
                     return r.stdout
             except Exception:

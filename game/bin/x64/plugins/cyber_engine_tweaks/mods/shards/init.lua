@@ -129,6 +129,22 @@ local function readJson(path)
     return nil
 end
 
+-- state.json / view.json are checked 10 times a second on the game's thread. Their first field is
+-- "seq", so peek at it and only parse the whole file (slow in Lua) when the engine wrote something new.
+local function readJsonNew(path, lastSeq)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local head = f:read(48)
+    if not head then f:close(); return nil end
+    local seq = tonumber(head:match('^{"seq":%s*(%-?%d+)'))
+    if seq ~= nil and seq == lastSeq then f:close(); return nil end
+    local rest = f:read("*a") or ""
+    f:close()
+    local ok, data = pcall(json.decode, head .. rest)
+    if ok then return data end
+    return nil
+end
+
 -- ------------------------------------------------------------------ settings
 local function loadSettings()
     local s = readJson("settings.json")
@@ -948,7 +964,7 @@ registerForEvent("onUpdate", function(dt)
     local on = activeOurs()
     if on then VR.lastStation = on.name end
 
-    local s = readJson("state.json")
+    local s = readJsonNew("state.json", VR.stateSeq)
     if s and s.seq ~= VR.stateSeq then
         VR.stateAt = VR.clock
         if VR.downShown then VR.downShown = false; VR.viewSeq = -1 end   -- engine is back: show the real list again
@@ -962,7 +978,7 @@ registerForEvent("onUpdate", function(dt)
         VR.downShown = true   -- instead of "Loading..." forever, say what's wrong
         pushView({ kind = "info", message = "The SHARDS music engine isn't running. Open the CET overlay (~) for details." })
     end
-    local v = readJson("view.json")
+    local v = (not VR.downShown) and readJsonNew("view.json", VR.viewSeq) or nil
     if v and v.seq ~= VR.viewSeq and not VR.downShown then
         VR.viewSeq = v.seq
         VR.view = v
