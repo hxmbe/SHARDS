@@ -42,9 +42,11 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 GAME_DIR = Path(os.environ["SHARDS_GAME"]) if os.environ.get("SHARDS_GAME") else None
 CET_MODS = GAME_DIR / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" if GAME_DIR else None
 LUA_MARK = "SHARDS: in-game side of the SHARDS music player"   # first line of our init.lua
+NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update RadioExt (it needs "
+                "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -249,6 +251,8 @@ class Station:
         self.last_debug = 0.0
         self.last_debug_text = ""
         self.last_cmd_at = 0.0        # when the window last sent a button press (polls faster for a while)
+        self.no_game_since = 0.0      # playing, but the game never picked up the stream (since when)
+        self.no_game_warned = False
         self.stations_sig = None
         self.tuned: str | None = None  # playlist station the game last tuned in to (None = 100.7 SHARDS)
         self._sync_stations()
@@ -923,6 +927,24 @@ class Station:
             self.status_until = 0.0
             self.status = ""
             self.dirty = True
+        # Playing, but the game never connected to the stream: no sound, and nothing said why.
+        # Usually RadioExt (or its RED4ext part) is missing or old, or another radio mod is in the way.
+        if self.player.playing and not self.live:
+            if not self.no_game_since:
+                self.no_game_since = now
+            elif now - self.no_game_since > 10.0:
+                if not self.no_game_warned:
+                    self.no_game_warned = True
+                    log.warning("playing for 10 s but the game never connected to the stream "
+                                "(RadioExt missing/outdated, or another radio mod blocking it?)")
+                    self.dirty = True
+                if not self.status:
+                    self.dirty = True
+                if not self.status or self.status == NO_GAME_NOTE:
+                    self.status, self.status_until = NO_GAME_NOTE, now + 3.0
+        else:
+            self.no_game_since = 0.0
+            self.no_game_warned = False
         self._art_tick(self.player.current)
         if not self.window_ok and now - self.window_checked > 10.0:
             self._locate_window()
