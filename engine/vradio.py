@@ -20,6 +20,7 @@ import logging
 import logging.handlers
 import os
 import random
+import socket
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,7 @@ NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update Rad
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -61,6 +62,7 @@ DEFAULTS = {
     "cet_mod_dir": r"C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077\bin\x64\plugins\cyber_engine_tweaks\mods\shards",
     "ffmpeg": "",
     "bitrate": "192k",
+    "encoder_input": "",          # "", "pipe" or "socket": how audio reaches the MP3 encoder ("" = pick)
     "gain": 1.0,
     "idle_pause_seconds": 3.0,
     "spotify_client_id": "",
@@ -135,6 +137,8 @@ class Encoder:
         self.err_tail: deque[str] = deque(maxlen=12)   # ffmpeg's own error lines (why it stopped)
         self.started_at = 0.0
         self.quick_deaths = 0                          # died within a few seconds of starting, in a row
+        self.mode = cfg.get("encoder_input") or self._saved_mode() or "pipe"
+        self.sock: socket.socket | None = None         # socket mode: where the PCM goes
 
     @property
     def running(self) -> bool:
@@ -145,22 +149,79 @@ class Encoder:
             return
         gain = float(self.cfg["gain"])
         af = f"volume={gain:.3f},alimiter=limit=0.97" if gain != 1.0 else "anull"
+        srv = None
+        if self.mode == "socket":
+            # Audio goes in over a local socket instead of stdin. Wine/Proton's pipes can make
+            # ffmpeg stop reading stdin after a second or so; sockets don't have that problem.
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            src = f"tcp://127.0.0.1:{srv.getsockname()[1]}"
+        else:
+            src = "pipe:0"
+        bad = ["-bogus_test_option"] if self.mode == "pipe" and self.cfg.get("_test_break_pipe") else []
         self.proc = subprocess.Popen(
-            [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error",
-             "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-af", af,
+            [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", *bad,
+             "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", src, "-af", af,
              "-c:a", "libmp3lame", "-b:a", self.cfg["bitrate"], "-f", "mp3", "-flush_packets", "1", "pipe:1"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            stdin=subprocess.PIPE if srv is None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
         self.started_at = time.monotonic()
         self.err_tail.clear()
+        if self.sock:                    # the previous run's connection (it stopped on its own)
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        if srv is not None:
+            threading.Thread(target=self._accept, args=(srv, self.proc), daemon=True, name="encoder-in").start()
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True, name="pump").start()
         threading.Thread(target=self._errs, args=(self.proc,), daemon=True, name="encoder-err").start()
-        log.info("encoder started")
+        log.info("encoder started (%s)", self.mode)
+
+    def _accept(self, srv: socket.socket, proc: subprocess.Popen):
+        srv.settimeout(10.0)
+        try:
+            conn, _ = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self.proc is proc:
+                self.sock = conn
+            else:
+                conn.close()
+        except OSError:
+            pass
+        finally:
+            srv.close()
+
+    def switch_mode(self) -> bool:
+        """Pipe kept failing: use the socket next (and remember it for next time). False if already did."""
+        if self.mode == "socket":
+            return False
+        self.mode = "socket"
+        try:
+            (DATA_DIR / "encoder_input.txt").write_text("socket", encoding="utf-8")
+        except OSError:
+            pass
+        return True
+
+    @staticmethod
+    def _saved_mode() -> str:
+        try:
+            m = (DATA_DIR / "encoder_input.txt").read_text(encoding="utf-8").strip()
+            return m if m in ("pipe", "socket") else ""
+        except OSError:
+            return ""
 
     def write(self, pcm: bytes):
         p = self.proc
         if p and p.poll() is None:
             try:
-                p.stdin.write(pcm)
+                if self.mode == "socket":
+                    if self.sock:
+                        self.sock.sendall(pcm)
+                else:
+                    p.stdin.write(pcm)
             except (OSError, ValueError):
                 pass                    # it just stopped; the engine loop notices and restarts it
 
@@ -194,9 +255,16 @@ class Encoder:
 
     def stop(self):
         p, self.proc = self.proc, None
+        sk, self.sock = self.sock, None
+        if sk:
+            try:
+                sk.close()
+            except OSError:
+                pass
         if p and p.poll() is None:
             try:
-                p.stdin.close()
+                if p.stdin:
+                    p.stdin.close()
             except Exception:
                 pass
             p.kill()
@@ -474,7 +542,7 @@ class Station:
             f"CET folder: {self.mod_dir}" + ("" if self.window_ok else "  (NOT FOUND: the SHARDS window can't talk to the engine)"),
             f"running for: {up // 60} min",
             f"stream: {'live' if self.live else 'idle'}, {self.listeners} listening, encoder {'on' if self.encoder.running else 'off'}",
-            f"encoder last stopped: {self.enc_last_error or 'never'}",
+            f"encoder input: {self.encoder.mode}, last stopped: {self.enc_last_error or 'never'}",
             f"spotify login: {'yes' if self.spotify.connected else 'no'}",
             "links: " + ("; ".join(f"{x.get('name')} ({x.get('kind', 'spotify')}, {x.get('count')})" for x in self.links) or "none"),
             "stations: " + (", ".join(n for _, n in (self.stations_sig or [])) or "none"),
@@ -952,7 +1020,10 @@ class Station:
                     why = self.encoder.died()
                     self.enc_last_error = why
                     log.warning("encoder died (%s); restarting", why)
-                    if self.encoder.quick_deaths >= 3:
+                    if self.encoder.quick_deaths >= 2 and self.encoder.switch_mode():
+                        log.warning("encoder keeps stopping when fed through a pipe; switching to a local socket")
+                        self.encoder.quick_deaths = 0
+                    elif self.encoder.quick_deaths >= 3:
                         # Keeps dying right after starting: don't spin. Say so, and try again in a bit.
                         log.warning("encoder stopped 3 times in a row right after starting; waiting 20 s")
                         self.status, self.status_until = ENCODER_NOTE, time.monotonic() + 20.0
