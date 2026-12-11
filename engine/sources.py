@@ -216,6 +216,256 @@ def deezer(key: str, log, info: dict) -> list[dict] | None:
 
 
 # ------------------------------------------------------------------ music folders on your PC
+# ---------------------------------------------------------------- song tags without ffmpeg
+# Starting one ffmpeg per song is slow on big folders (very slow under Wine/Proton), so the common
+# formats are read here directly. Anything odd returns None and goes to ffmpeg as before.
+
+def _syncsafe(b: bytes) -> int:
+    return (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]
+
+
+_MP3_RATES = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+_MP3_KBPS = {  # (version is MPEG1, layer 3) and (MPEG2/2.5, layer 3)
+    True: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),
+    False: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),
+}
+
+
+def _id3_text(data: bytes) -> str:
+    if not data:
+        return ""
+    enc, body = data[0], data[1:]
+    try:
+        if enc == 0:
+            t = body.decode("latin-1")
+        elif enc == 1:
+            t = body.decode("utf-16")
+        elif enc == 2:
+            t = body.decode("utf-16-be")
+        else:
+            t = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    return t.split("\x00")[0].strip()
+
+
+def _mp3(f, size: int) -> dict | None:
+    head = f.read(10)
+    tag, start = {}, 0
+    if head[:3] == b"ID3":
+        ver, flags = head[3], head[5]
+        if flags & 0x80:
+            return None                             # unsynchronised tag: rare, let ffmpeg read it
+        tlen = _syncsafe(head[6:10])
+        start = 10 + tlen + (10 if flags & 0x10 else 0)
+        body = f.read(tlen)
+        if ver in (3, 4):
+            pos = 0
+            if flags & 0x40:                       # extended header
+                ext = _syncsafe(body[0:4]) if ver == 4 else int.from_bytes(body[0:4], "big") + 4
+                pos = ext
+            while pos + 10 <= len(body):
+                fid = body[pos:pos + 4]
+                if not fid.strip(b"\x00") or not fid.isalnum():
+                    break
+                n = _syncsafe(body[pos + 4:pos + 8]) if ver == 4 else int.from_bytes(body[pos + 4:pos + 8], "big")
+                data = body[pos + 10:pos + 10 + n]
+                pos += 10 + n
+                key = {b"TIT2": "title", b"TPE1": "artist", b"TPE2": "album_artist", b"TALB": "album"}.get(fid)
+                if key and key not in tag:
+                    v = _id3_text(data)
+                    if v:
+                        tag[key] = v
+                elif fid == b"APIC":
+                    tag["pic"] = True
+                elif fid == b"TLEN" and "duration" not in tag:
+                    try:
+                        tag["duration"] = int(int(_id3_text(data)) / 1000)
+                    except ValueError:
+                        pass
+        elif ver == 2:
+            return None                             # old ID3v2.2: let ffmpeg handle it
+    # first MPEG audio frame -> Xing/Info frame count, else constant-bitrate estimate
+    f.seek(start)
+    buf = f.read(65536)
+    i = 0
+    while i + 4 <= len(buf):
+        if buf[i] == 0xFF and (buf[i + 1] & 0xE6) == 0xE2:
+            b1, b2, b3 = buf[i + 1], buf[i + 2], buf[i + 3]
+            vbits, br, sr = (b1 >> 3) & 3, b2 >> 4, (b2 >> 2) & 3
+            if vbits != 1 and br not in (0, 15) and sr != 3:
+                mpeg1 = vbits == 3
+                rate = _MP3_RATES[vbits][sr]
+                spf = 1152 if mpeg1 else 576
+                mono = (b3 >> 6) == 3
+                side = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+                x = buf[i + 4 + side:i + 4 + side + 12]
+                if x[:4] in (b"Xing", b"Info") and x[7] & 1:
+                    frames = int.from_bytes(x[8:12], "big")
+                    tag.setdefault("duration", int(frames * spf / rate))
+                else:
+                    kbps = _MP3_KBPS[mpeg1][br]
+                    tag.setdefault("duration", int((size - start - i) * 8 / (kbps * 1000)))
+                tag.setdefault("pic", False)
+                return tag
+        i += 1
+    return None
+
+
+def _vorbis_comments(b: bytes, tag: dict) -> None:
+    n = int.from_bytes(b[0:4], "little")
+    pos = 4 + n
+    count = int.from_bytes(b[pos:pos + 4], "little")
+    pos += 4
+    for _ in range(min(count, 500)):
+        ln = int.from_bytes(b[pos:pos + 4], "little")
+        s = b[pos + 4:pos + 4 + ln].decode("utf-8", "replace")
+        pos += 4 + ln
+        k, _, v = s.partition("=")
+        k = k.lower()
+        k = {"albumartist": "album_artist", "album artist": "album_artist"}.get(k, k)
+        if k in ("title", "artist", "album_artist", "album") and k not in tag and v.strip():
+            tag[k] = v.strip()
+        elif k == "metadata_block_picture":
+            tag["pic"] = True
+
+
+def _flac(f) -> dict | None:
+    if f.read(4) != b"fLaC":
+        return None
+    tag = {"pic": False}
+    while True:
+        h = f.read(4)
+        if len(h) < 4:
+            return None
+        last, kind, n = h[0] & 0x80, h[0] & 0x7F, int.from_bytes(h[1:4], "big")
+        if kind in (0, 4):
+            b = f.read(n)
+            if kind == 0:
+                rate = (b[10] << 12) | (b[11] << 4) | (b[12] >> 4)
+                total = ((b[13] & 0x0F) << 32) | int.from_bytes(b[14:18], "big")
+                if rate:
+                    tag["duration"] = int(total / rate)
+            else:
+                _vorbis_comments(b, tag)
+        else:
+            if kind == 6:
+                tag["pic"] = True
+            f.seek(n, 1)
+        if last:
+            return tag
+
+
+def _mp4(f, size: int) -> dict | None:
+    tag = {"pic": False}
+
+    def atoms(start, end):
+        pos = start
+        while pos + 8 <= end:
+            f.seek(pos)
+            h = f.read(8)
+            n, kind = int.from_bytes(h[:4], "big"), h[4:8]
+            hl = 8
+            if n == 1:
+                n, hl = int.from_bytes(f.read(8), "big"), 16
+            elif n == 0:
+                n = end - pos
+            if n < hl:
+                return
+            yield kind, pos + hl, pos + n
+            pos += n
+
+    found = False
+    for kind, s, e in atoms(0, size):
+        if kind != b"moov":
+            continue
+        found = True
+        for k2, s2, e2 in atoms(s, e):
+            if k2 == b"mvhd":
+                f.seek(s2)
+                b = f.read(32)
+                if b[0] == 1:
+                    scale, dur = int.from_bytes(b[20:24], "big"), int.from_bytes(b[24:32], "big")
+                else:
+                    scale, dur = int.from_bytes(b[12:16], "big"), int.from_bytes(b[16:20], "big")
+                if scale:
+                    tag["duration"] = int(dur / scale)
+            elif k2 == b"udta":
+                for k3, s3, e3 in atoms(s2, e2):
+                    if k3 != b"meta":
+                        continue
+                    for k4, s4, e4 in atoms(s3 + 4, e3):     # meta has 4 bytes of version/flags
+                        if k4 != b"ilst":
+                            continue
+                        for k5, s5, e5 in atoms(s4, e4):
+                            key = {b"\xa9nam": "title", b"\xa9ART": "artist", b"aART": "album_artist",
+                                   b"\xa9alb": "album"}.get(k5)
+                            if k5 == b"covr":
+                                tag["pic"] = True
+                            if not key:
+                                continue
+                            for k6, s6, e6 in atoms(s5, e5):
+                                if k6 == b"data":
+                                    f.seek(s6 + 8)
+                                    v = f.read(e6 - s6 - 8).decode("utf-8", "replace").strip()
+                                    if v:
+                                        tag.setdefault(key, v)
+        break
+    return tag if found and "duration" in tag else None
+
+
+def _ogg(f, size: int) -> dict | None:
+    head = f.read(65536)
+    if head[:4] != b"OggS":
+        return None
+    tag = {"pic": False}
+    if b"\x01vorbis" in head[:200]:
+        j = head.index(b"\x01vorbis")
+        rate = int.from_bytes(head[j + 12:j + 16], "little")
+        c = head.find(b"\x03vorbis")
+        skip = 0
+        if c > 0:
+            _vorbis_comments(head[c + 7:], tag)
+    elif b"OpusHead" in head[:200]:
+        j = head.index(b"OpusHead")
+        rate, skip = 48000, int.from_bytes(head[j + 10:j + 12], "little")
+        c = head.find(b"OpusTags")
+        if c > 0:
+            _vorbis_comments(head[c + 8:], tag)
+    else:
+        return None
+    f.seek(max(0, size - 65536))
+    tail = f.read()
+    k = tail.rfind(b"OggS")
+    if k < 0 or not rate:
+        return None
+    gran = int.from_bytes(tail[k + 6:k + 14], "little")
+    tag["duration"] = int(max(0, gran - skip) / rate)
+    return tag
+
+
+def native_tags(p) -> dict | None:
+    ext = p.suffix.lower()
+    try:
+        size = p.stat().st_size
+        with open(p, "rb") as f:
+            if ext == ".mp3":
+                t = _mp3(f, size)
+            elif ext == ".flac":
+                t = _flac(f)
+            elif ext in (".m4a", ".mp4", ".aac", ".alac", ".m4b"):
+                t = _mp4(f, size)
+            elif ext in (".ogg", ".oga", ".opus"):
+                t = _ogg(f, size)
+            else:
+                return None
+    except Exception:
+        return None
+    if not t or not t.get("duration"):
+        return None
+    return t
+
+
 class Folders:
     """Reads tags with the bundled ffmpeg (no extra libraries). Tags are cached by file + date."""
 
@@ -248,6 +498,9 @@ class Folders:
         return {"title": stem.strip(), "artist": ""}
 
     def _probe(self, p: Path) -> dict:
+        t = native_tags(p)
+        if t is not None:
+            return t
         try:
             r = subprocess.run([self.ffmpeg, "-hide_banner", "-i", str(p)], capture_output=True,
                                timeout=10, creationflags=NO_WINDOW | 0x4000)   # below normal priority
@@ -264,6 +517,16 @@ class Folders:
             tag["duration"] = int(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)))
         tag["pic"] = "attached pic" in err
         return tag
+
+    def _save(self):
+        with self.lock:
+            data = json.dumps(self.tags)
+        try:
+            tmp = self.cache_path.with_suffix(".tmp")
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, self.cache_path)
+        except OSError:
+            pass
 
     def songs(self, folder: str, progress=None) -> list[dict]:
         files = self.files(folder)
@@ -288,11 +551,9 @@ class Folders:
                     done += 1
                     if progress and done % 25 == 0:
                         progress(done, len(todo))
-            with self.lock:
-                try:
-                    self.cache_path.write_text(json.dumps(self.tags), encoding="utf-8")
-                except OSError:
-                    pass
+                    if done % 500 == 0:             # big first scans: keep what's done if the game closes
+                        self._save()
+            self._save()
         songs = []
         for item in out:
             if not item:

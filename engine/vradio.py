@@ -42,11 +42,13 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 GAME_DIR = Path(os.environ["SHARDS_GAME"]) if os.environ.get("SHARDS_GAME") else None
 CET_MODS = GAME_DIR / "bin" / "x64" / "plugins" / "cyber_engine_tweaks" / "mods" if GAME_DIR else None
 LUA_MARK = "SHARDS: in-game side of the SHARDS music player"   # first line of our init.lua
+ENCODER_NOTE = ("No sound: the audio encoder (ffmpeg) keeps stopping. Trying again in 20 s. "
+                "If it keeps happening, send debug.txt (Copy debug info).")
 NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update RadioExt (it needs "
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -130,6 +132,9 @@ class Encoder:
         self.clients: list[deque] = []
         self.cond = threading.Condition()
         self.recent: deque[bytes] = deque(maxlen=8)
+        self.err_tail: deque[str] = deque(maxlen=12)   # ffmpeg's own error lines (why it stopped)
+        self.started_at = 0.0
+        self.quick_deaths = 0                          # died within a few seconds of starting, in a row
 
     @property
     def running(self) -> bool:
@@ -144,14 +149,35 @@ class Encoder:
             [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error",
              "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-af", af,
              "-c:a", "libmp3lame", "-b:a", self.cfg["bitrate"], "-f", "mp3", "-flush_packets", "1", "pipe:1"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+        self.started_at = time.monotonic()
+        self.err_tail.clear()
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True, name="pump").start()
+        threading.Thread(target=self._errs, args=(self.proc,), daemon=True, name="encoder-err").start()
         log.info("encoder started")
 
     def write(self, pcm: bytes):
         p = self.proc
         if p and p.poll() is None:
-            p.stdin.write(pcm)
+            try:
+                p.stdin.write(pcm)
+            except (OSError, ValueError):
+                pass                    # it just stopped; the engine loop notices and restarts it
+
+    def _errs(self, proc: subprocess.Popen):
+        for line in proc.stderr:
+            t = line.decode("utf-8", "replace").strip()
+            if t:
+                self.err_tail.append(t)
+
+    def died(self) -> str:
+        """Called when the encoder stopped on its own: says why, as far as ffmpeg told us."""
+        p = self.proc
+        code = p.poll() if p else None
+        quick = time.monotonic() - self.started_at < 5.0
+        self.quick_deaths = self.quick_deaths + 1 if quick else 0
+        why = " | ".join(list(self.err_tail)[-3:]) or "no error text"
+        return f"exit code {code}, {why}"
 
     def _pump(self, proc: subprocess.Popen):
         while True:
@@ -253,6 +279,8 @@ class Station:
         self.last_cmd_at = 0.0        # when the window last sent a button press (polls faster for a while)
         self.no_game_since = 0.0      # playing, but the game never picked up the stream (since when)
         self.no_game_warned = False
+        self.enc_retry_at = 0.0        # encoder kept dying: don't restart it before this
+        self.enc_last_error = ""       # why it last stopped (for debug.txt)
         self.stations_sig = None
         self.tuned: str | None = None  # playlist station the game last tuned in to (None = 100.7 SHARDS)
         self._sync_stations()
@@ -446,6 +474,7 @@ class Station:
             f"CET folder: {self.mod_dir}" + ("" if self.window_ok else "  (NOT FOUND: the SHARDS window can't talk to the engine)"),
             f"running for: {up // 60} min",
             f"stream: {'live' if self.live else 'idle'}, {self.listeners} listening, encoder {'on' if self.encoder.running else 'off'}",
+            f"encoder last stopped: {self.enc_last_error or 'never'}",
             f"spotify login: {'yes' if self.spotify.connected else 'no'}",
             "links: " + ("; ".join(f"{x.get('name')} ({x.get('kind', 'spotify')}, {x.get('count')})" for x in self.links) or "none"),
             "stations: " + (", ".join(n for _, n in (self.stations_sig or [])) or "none"),
@@ -918,9 +947,21 @@ class Station:
                 self.player.set_hold(True)
                 self.encoder.stop()
                 log.info("IDLE")
-            if self.live and not self.encoder.running:
-                log.warning("encoder died; restarting")
-                self.encoder.start()
+            if self.live and not self.encoder.running and time.monotonic() >= self.enc_retry_at:
+                if self.encoder.proc is not None:            # stopped on its own (not by us)
+                    why = self.encoder.died()
+                    self.enc_last_error = why
+                    log.warning("encoder died (%s); restarting", why)
+                    if self.encoder.quick_deaths >= 3:
+                        # Keeps dying right after starting: don't spin. Say so, and try again in a bit.
+                        log.warning("encoder stopped 3 times in a row right after starting; waiting 20 s")
+                        self.status, self.status_until = ENCODER_NOTE, time.monotonic() + 20.0
+                        self.dirty = True
+                        self.encoder.quick_deaths = 0
+                        self.encoder.proc = None
+                        self.enc_retry_at = time.monotonic() + 20.0
+                if time.monotonic() >= self.enc_retry_at:
+                    self.encoder.start()
         self.poll_cmds()
         now = time.monotonic()
         if self.status_until and now > self.status_until:   # short messages like "Saved" fade after 2 s
