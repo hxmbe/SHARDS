@@ -27,6 +27,43 @@ MAX_FOLDER_SONGS = 5000
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
+_WINE: bool | None = None
+
+
+def on_wine() -> bool:
+    """True when the game runs through Wine/Proton (Linux, Steam Deck)."""
+    global _WINE
+    if _WINE is None:
+        try:
+            import ctypes
+            _WINE = hasattr(ctypes.WinDLL("ntdll"), "wine_get_version")
+        except Exception:
+            _WINE = False
+    return _WINE
+
+
+def _wine_home() -> str:
+    """The Linux home folder as a Windows path (Z:\\home\\you), or ""."""
+    h = os.environ.get("WINEHOMEDIR") or ""          # Wine sets it as \??\Z:\home\you
+    if h.startswith("\\??\\"):
+        h = h[4:]
+    return h if h and os.path.isdir(h) else ""
+
+
+def _linux_path(t: str) -> str:
+    """Under Proton, people paste Linux paths (/home/you/Music, ~/Music): turn them into Wine's
+    Z:\\ paths. Their real home beats the empty one inside the Proton prefix."""
+    if not on_wine():
+        return t
+    if re.match(r"^/[^/]", t):
+        return "Z:" + t.replace("/", "\\")
+    if t.startswith("~") and _wine_home():
+        alt = _wine_home() + t[1:].replace("/", "\\")
+        if os.path.isdir(alt):
+            return alt
+    return t
+
+
 def _get(url: str, timeout=20) -> str:
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
@@ -43,6 +80,7 @@ def parse(text: str) -> tuple[str, str] | None:
     t = (text or "").strip().strip('"').strip()
     if not t:
         return None
+    t = _linux_path(t)
     if re.match(r"^[A-Za-z]:[\\/]", t) or t.startswith("\\\\") or t.startswith("~"):
         p = Path(os.path.expandvars(os.path.expanduser(t)))
         return ("folder", str(p)) if p.is_dir() else ("badfolder", str(p))
@@ -502,8 +540,9 @@ class Folders:
         if t is not None:
             return t
         try:
-            r = subprocess.run([self.ffmpeg, "-hide_banner", "-i", str(p)], capture_output=True,
-                               timeout=10, creationflags=NO_WINDOW | 0x4000)   # below normal priority
+            r = subprocess.run([self.ffmpeg, "-hide_banner", "-nostdin", "-i", str(p)], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=10,
+                               creationflags=NO_WINDOW | 0x4000)   # below normal priority
             err = r.stderr.decode("utf-8", "replace")
         except Exception:
             return {}
@@ -572,9 +611,10 @@ class Folders:
         f = Path(track.get("file") or "")
         if track.get("pic", True) and f.exists():
             try:
-                r = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(f), "-an",
-                                    "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
-                                   capture_output=True, timeout=10, creationflags=NO_WINDOW | 0x4000)
+                r = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(f),
+                                    "-an", "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
+                                   capture_output=True, stdin=subprocess.DEVNULL, timeout=10,
+                                   creationflags=NO_WINDOW | 0x4000)
                 if len(r.stdout) > 500:
                     return r.stdout
             except Exception:

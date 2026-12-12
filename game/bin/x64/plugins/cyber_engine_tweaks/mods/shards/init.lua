@@ -814,6 +814,21 @@ local function debugInfo()
     return table.concat(L, "\n")
 end
 
+-- Why the engine is off, when it said so itself (port taken, startup error): first line of debug.txt.
+local function offReason()
+    if VR.clock - (VR.offReadAt or -10) > 2 then
+        VR.offReadAt = VR.clock
+        VR.offWhy = nil
+        local f = io.open("debug.txt", "r")
+        if f then
+            local l = f:read("*l")
+            f:close()
+            if l and l:sub(1, 11) == "ENGINE OFF:" then VR.offWhy = l:sub(13) end
+        end
+    end
+    return VR.offWhy
+end
+
 local function copyDebug()
     local ok = pcall(function() ImGui.SetClipboardText(debugInfo()) end)
     VR.copiedAt = ok and VR.clock or -100
@@ -832,6 +847,8 @@ registerForEvent("onDraw", function()
         local s = VR.state or {}
         if VR.engineDown() then
             ImGui.TextColored(1, 0.35, 0.35, 1, "The SHARDS music engine isn't running.")
+            local why = offReason()
+            if why then ImGui.TextWrapped("Reason: " .. why) end
             ImGui.TextWrapped("Check that red4ext\\plugins\\SHARDS is in your game folder and that your antivirus didn't remove anything. Details are in %LOCALAPPDATA%\\SHARDS\\shards.log and engine_output.txt.")
             if ImGui.Button("Copy debug info##down") then copyDebug() end
             ImGui.SameLine()

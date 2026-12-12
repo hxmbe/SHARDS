@@ -49,7 +49,7 @@ NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update Rad
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -109,6 +109,26 @@ def find_window(default: Path) -> Path | None:
     return None
 
 
+def engine_off(cfg: dict, why: str) -> None:
+    """The engine can't run this game session: leave the reason where the SHARDS window shows it
+    (first line of debug.txt) and where "Copy debug info" picks it up."""
+    try:
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 6000))
+            logtail = "\n".join(f.read().decode("utf-8", "replace").splitlines()[-30:])
+    except OSError:
+        logtail = "(none)"
+    text = (f"ENGINE OFF: {why}\nengine {VERSION}, Python {sys.version.split()[0]}\n"
+            f"----- shards.log (last 30 lines) -----\n{logtail}\n")
+    for d in (find_window(Path(cfg["cet_mod_dir"])), DATA_DIR):
+        if d:
+            try:
+                (d / "debug.txt").write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+
+
 def atomic_write(path: Path, data: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,7 +157,11 @@ class Encoder:
         self.err_tail: deque[str] = deque(maxlen=12)   # ffmpeg's own error lines (why it stopped)
         self.started_at = 0.0
         self.quick_deaths = 0                          # died within a few seconds of starting, in a row
-        self.mode = cfg.get("encoder_input") or self._saved_mode() or "pipe"
+        # Wine/Proton (Linux, Steam Deck): its pipes make ffmpeg stop reading after a second, so start
+        # with the socket there. Elsewhere the pipe; if it keeps failing, the other way is tried once.
+        forced = cfg.get("encoder_input") if cfg.get("encoder_input") in ("pipe", "socket") else ""
+        self.mode = forced or self._saved_mode() or ("socket" if sources.on_wine() else "pipe")
+        self.tried = {"pipe", "socket"} if forced else {self.mode}
         self.sock: socket.socket | None = None         # socket mode: where the PCM goes
 
     @property
@@ -161,7 +185,7 @@ class Encoder:
             src = "pipe:0"
         bad = ["-bogus_test_option"] if self.mode == "pipe" and self.cfg.get("_test_break_pipe") else []
         self.proc = subprocess.Popen(
-            [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", *bad,
+            [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", "-nostdin", *bad,
              "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", src, "-af", af,
              "-c:a", "libmp3lame", "-b:a", self.cfg["bitrate"], "-f", "mp3", "-flush_packets", "1", "pipe:1"],
             stdin=subprocess.PIPE if srv is None else subprocess.DEVNULL,
@@ -185,6 +209,7 @@ class Encoder:
         try:
             conn, _ = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(5.0)        # ffmpeg stuck: don't freeze the audio clock with it
             if self.proc is proc:
                 self.sock = conn
             else:
@@ -195,12 +220,15 @@ class Encoder:
             srv.close()
 
     def switch_mode(self) -> bool:
-        """Pipe kept failing: use the socket next (and remember it for next time). False if already did."""
-        if self.mode == "socket":
+        """This way of feeding ffmpeg keeps failing: try the other one (and remember it for next time).
+        False when both were tried already."""
+        other = "pipe" if self.mode == "socket" else "socket"
+        if other in self.tried:
             return False
-        self.mode = "socket"
+        self.mode = other
+        self.tried.add(other)
         try:
-            (DATA_DIR / "encoder_input.txt").write_text("socket", encoding="utf-8")
+            (DATA_DIR / "encoder_input.txt").write_text(other, encoding="utf-8")
         except OSError:
             pass
         return True
@@ -223,7 +251,13 @@ class Encoder:
                 else:
                     p.stdin.write(pcm)
             except (OSError, ValueError):
-                pass                    # it just stopped; the engine loop notices and restarts it
+                # It just stopped, or (socket) a send broke off halfway: the stream would be out of step
+                # from here on, so end this run. The engine loop notices and starts a clean one.
+                if self.mode == "socket" and p.poll() is None:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
 
     def _errs(self, proc: subprocess.Popen):
         for line in proc.stderr:
@@ -287,6 +321,7 @@ class Station:
         self.resolver = Resolver(DATA_DIR / "yt_cache.json", log)
         self.encoder = Encoder(cfg)
         self.player = Player(cfg["ffmpeg"], self.resolver, log, self.changed)
+        self.player.input_mode = self.encoder.mode
         self.folders = sources.Folders(cfg["ffmpeg"], DATA_DIR / "local_tags.json", log)
         self.player.output = self._out
         self.lock = threading.RLock()
@@ -542,7 +577,8 @@ class Station:
             f"CET folder: {self.mod_dir}" + ("" if self.window_ok else "  (NOT FOUND: the SHARDS window can't talk to the engine)"),
             f"running for: {up // 60} min",
             f"stream: {'live' if self.live else 'idle'}, {self.listeners} listening, encoder {'on' if self.encoder.running else 'off'}",
-            f"encoder input: {self.encoder.mode}, last stopped: {self.enc_last_error or 'never'}",
+            f"encoder input: {self.encoder.mode}{' (Wine/Proton)' if sources.on_wine() else ''}, "
+            f"last stopped: {self.enc_last_error or 'never'}",
             f"spotify login: {'yes' if self.spotify.connected else 'no'}",
             "links: " + ("; ".join(f"{x.get('name')} ({x.get('kind', 'spotify')}, {x.get('count')})" for x in self.links) or "none"),
             "stations: " + (", ".join(n for _, n in (self.stations_sig or [])) or "none"),
@@ -1020,9 +1056,12 @@ class Station:
                     why = self.encoder.died()
                     self.enc_last_error = why
                     log.warning("encoder died (%s); restarting", why)
+                    was = self.encoder.mode
                     if self.encoder.quick_deaths >= 2 and self.encoder.switch_mode():
-                        log.warning("encoder keeps stopping when fed through a pipe; switching to a local socket")
+                        log.warning("encoder keeps stopping when fed through a %s; switching to a %s", was,
+                                    "local socket" if self.encoder.mode == "socket" else "pipe")
                         self.encoder.quick_deaths = 0
+                        self.player.input_mode = self.encoder.mode   # songs are fed the same way
                     elif self.encoder.quick_deaths >= 3:
                         # Keeps dying right after starting: don't spin. Say so, and try again in a bit.
                         log.warning("encoder stopped 3 times in a row right after starting; waiting 20 s")
@@ -1286,12 +1325,15 @@ def main():
     except OSError as e:
         log.warning("can't use port %s (%s): another copy of SHARDS, or another program, is using it. "
                     "SHARDS stays off for this game session.", cfg["port"], e)
+        engine_off(cfg, f"port {cfg['port']} is used by another program (or a second copy of SHARDS). "
+                        "Close it, or remove the extra SHARDS folder, and restart the game.")
         return
     log.info("SHARDS engine %s starting (game folder: %s)", VERSION, GAME_DIR)
     try:
         st = Station(cfg)
-    except Exception:
+    except Exception as e:
         log.exception("SHARDS engine couldn't start")
+        engine_off(cfg, f"it couldn't start ({e.__class__.__name__}: {e}). Copy debug info and post it on Nexus.")
         raise
     server.RequestHandlerClass = make_handler(st)
     server.daemon_threads = True

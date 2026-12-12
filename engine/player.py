@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -350,10 +351,52 @@ class Resolver:
             return []
 
 
+class SocketFeed:
+    """Hands a song's bytes to ffmpeg over a local socket (ffmpeg -i tcp://...) instead of its stdin.
+    Under Wine/Proton ffmpeg stops reading a pipe after a second or so; sockets don't have that problem."""
+
+    def __init__(self):
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.url = f"tcp://127.0.0.1:{self.srv.getsockname()[1]}"
+        self.conn: socket.socket | None = None
+        self.closed = False
+
+    def write(self, b: bytes):
+        if self.conn is None:
+            if self.closed:
+                raise OSError("song feed closed")
+            self.srv.settimeout(10.0)          # ffmpeg connects within a moment of starting
+            try:
+                conn, _ = self.srv.accept()
+            finally:
+                self.srv.close()
+            conn.settimeout(None)              # then block like a pipe: ffmpeg reads at its own pace
+            self.conn = conn
+        self.conn.sendall(b)
+
+    def close(self):
+        self.closed = True
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        if self.conn:
+            try:
+                self.conn.shutdown(socket.SHUT_WR)   # end of song: ffmpeg sees the end, like a closed pipe
+            except OSError:
+                pass
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+
+
 class Decoder:
     """One song: ffmpeg pulls audio from YouTube and outputs float PCM into a bounded buffer."""
 
-    def __init__(self, ffmpeg: str, src: dict, start: float, log):
+    def __init__(self, ffmpeg: str, src: dict, start: float, log, mode: str = "pipe"):
         self.buf: deque[bytes] = deque()
         self.buffered = 0
         self.produced = 0
@@ -362,17 +405,26 @@ class Decoder:
         self.log = log
         self.src = src
         self.killed = False
+        self.net_failed = False       # the download broke off (YouTube said no, connection dropped)
         # Python downloads the song and pipes it into ffmpeg, so ffmpeg itself never needs internet
         # access (security software has been seen blocking ffmpeg's network traffic).
-        args = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+        args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
         if start > 0:
             args += ["-ss", f"{start:.2f}"]
         local = src.get("file")
-        args += ["-i", local or "pipe:0", "-vn", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+        self.feed = SocketFeed() if not local and mode == "socket" else None
+        args += ["-i", local or (self.feed.url if self.feed else "pipe:0"), "-vn",
+                 "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
                  "-f", "f32le", "-ar", str(RATE), "-ac", str(CH), "pipe:1"]
-        self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     stdin=subprocess.DEVNULL if local else subprocess.PIPE,
-                                     creationflags=NO_WINDOW | LOW)    # 4 s ahead: it can wait for the game
+        try:
+            self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         stdin=subprocess.PIPE if not local and not self.feed else subprocess.DEVNULL,
+                                         creationflags=NO_WINDOW | LOW)    # 4 s ahead: it can wait for the game
+        except Exception:
+            if self.feed:
+                self.feed.close()
+            raise
+        self.sink = None if local else (self.feed or self.proc.stdin)
         if not local:
             threading.Thread(target=self._download_hls if src.get("hls") else self._download,
                              daemon=True, name="download").start()
@@ -381,6 +433,7 @@ class Decoder:
 
     def _download(self):
         """Fetch the audio in 1 MB pieces (YouTube slows down single huge requests) into ffmpeg."""
+        import http.client
         import urllib.request
         headers = dict(self.src.get("headers") or {})
         pos, piece, tries = 0, 1 << 20, 0
@@ -393,18 +446,32 @@ class Decoder:
                         cr = r.headers.get("Content-Range") or ""
                         if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
                             total = int(cr.rsplit("/", 1)[1])
+                        cl = r.headers.get("Content-Length") or ""
+                        expect = int(cl) if cl.isdigit() else None
+                        # A server that ignores ranges starts from byte 0 again: skip what ffmpeg already has.
+                        skip = pos if r.status == 200 and pos > 0 else 0
+                        got = 0
                         while not self.killed:
                             b = r.read(65536)
                             if not b:
                                 break
-                            self.proc.stdin.write(b)
+                            got += len(b)
+                            if skip:
+                                if len(b) <= skip:
+                                    skip -= len(b)
+                                    continue
+                                b, skip = b[skip:], 0
+                            self.sink.write(b)
                             pos += len(b)
+                        if expect is not None and got < expect and not self.killed:
+                            # the connection closed early: that's not the end of the song
+                            raise ConnectionError(f"connection dropped after {got} of {expect} bytes")
                     tries = 0
                 except urllib.error.HTTPError as e:
                     if e.code == 416:      # asked past the end: done
                         break
                     raise
-                except (OSError, ValueError) as e:
+                except (OSError, ValueError, http.client.HTTPException) as e:   # dropped mid-piece too
                     if self.killed:
                         return
                     tries += 1
@@ -419,10 +486,11 @@ class Decoder:
                     break
         except Exception as e:
             if not self.killed:
+                self.net_failed = True
                 self.log.warning("song download failed: %s", e)
         finally:
             try:
-                self.proc.stdin.close()
+                self.sink.close()
             except Exception:
                 pass
 
@@ -456,15 +524,16 @@ class Decoder:
                 if line.startswith("#EXT-X-MAP:"):
                     m = re.search(r'URI="([^"]+)"', line)
                     if m:
-                        self.proc.stdin.write(get(urllib.parse.urljoin(url, m.group(1))))
+                        self.sink.write(get(urllib.parse.urljoin(url, m.group(1))))
                 elif line and not line.startswith("#"):
-                    self.proc.stdin.write(get(urllib.parse.urljoin(url, line)))
+                    self.sink.write(get(urllib.parse.urljoin(url, line)))
         except Exception as e:
             if not self.killed:
+                self.net_failed = True
                 self.log.warning("song download failed: %s", e)
         finally:
             try:
-                self.proc.stdin.close()
+                self.sink.close()
             except Exception:
                 pass
 
@@ -515,6 +584,8 @@ class Decoder:
         self.killed = True
         if self.proc.poll() is None:
             self.proc.kill()
+        if self.feed:
+            self.feed.close()
         with self.cond:
             self.eof = True
             self.cond.notify_all()
@@ -543,6 +614,8 @@ class Player:
         self.unshuffled: list[dict] | None = None   # the list's real order, kept while shuffled
         self.fail_streak = 0          # songs in a row that gave no audio
         self.miss_streak = 0          # songs in a row that couldn't be found at all
+        self.input_mode = "pipe"      # how song bytes reach ffmpeg: "pipe" or "socket" (Wine/Proton)
+        self.retried = ""             # song whose broken download was already retried with a fresh link
         try:
             self.muffler: Muffler | None = Muffler()
         except Exception as e:        # numpy/scipy missing: music still plays, just no muffle effect
@@ -684,7 +757,11 @@ class Player:
                         self.on_change()
                     return
                 if self.playing:
-                    self.decoder = Decoder(self.ffmpeg, src, start, self.log)
+                    try:
+                        self.decoder = Decoder(self.ffmpeg, src, start, self.log, self.input_mode)
+                    except Exception as e:     # ffmpeg missing / blocked: say so instead of silence forever
+                        self.log.warning("couldn't start ffmpeg for this song: %s", e)
+                        self.playing = False
                 self.on_change()
             self._prefetch(gen)
 
@@ -757,7 +834,17 @@ class Player:
                         advance_song = True
             if advance_song:
                 with self.lock:
-                    if self.decoder is dec and dec.produced == 0:
+                    cur = self.current or {}
+                    key = self.resolver._rkey(cur) if cur else ""
+                    if self.decoder is dec and dec.net_failed and key and self.retried != key:
+                        # YouTube refused the link or the connection dropped: get a fresh link once and
+                        # carry on from the same second, instead of skipping (or cutting) the song.
+                        self.retried = key
+                        self.log.warning("download of %s broke off at %.0f s; getting a fresh link",
+                                         cur.get("title"), self.position)
+                        self._load(self.index, self.position, play=True)
+                        dec = None
+                    elif self.decoder is dec and dec.produced == 0:
                         # The song gave no audio at all (download or decode failed): don't loop on it,
                         # and stop after a few in a row instead of silently skipping forever.
                         self.fail_streak += 1
@@ -770,6 +857,8 @@ class Player:
                             dec = None
                     elif self.decoder is dec:
                         self.fail_streak = 0
+                        if not dec.net_failed:
+                            self.retried = ""
                     if dec is not None and self.decoder is dec:
                         if self.repeat_one and dec.produced > 0:
                             self._load(self.index, 0.0, play=True)
