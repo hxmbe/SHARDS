@@ -411,23 +411,32 @@ public abstract class ShardsUtil {
         if ShardsUtil.TextWidth(s, size, upper) <= width {
             return s;
         }
+        // UTF8 versions count letters, not bytes: cutting "Beyoncé" or a Japanese title by bytes left
+        // half a letter (garbage) at the end.
         let t: String = upper ? StrUpper(s) : s;
         let room: Float = width - ShardsUtil.TextWidth("...", size, false);
         let used: Float = 0.0;
-        let n: Int32 = StrLen(t);
+        let n: Int32 = UTF8StrLen(t);
         let i: Int32 = 0;
         while i < n {
-            used += ShardsUtil.CharW(StrMid(t, i, 1)) * Cast<Float>(size);
+            used += ShardsUtil.CharW(UTF8StrMid(t, i, 1)) * Cast<Float>(size);
             if used > room {
                 break;
             }
             i += 1;
         }
-        return StrLeft(s, Max(1, i)) + "...";
+        return UTF8StrLeft(s, Max(1, i)) + "...";
     }
 
     // Width of one character of the game font (Rajdhani), as a fraction of the font size.
     public static func CharW(c: String) -> Float {
+        let bytes: Int32 = StrLen(c);
+        if bytes >= 3 {
+            return 0.95;            // Japanese, Chinese, Korean, symbols: about a full square each
+        }
+        if bytes == 2 {
+            return 0.46;            // accented Latin, Cyrillic, Greek
+        }
         if Equals(c, " ") || StrFindFirst("iIl1|!.,:;'[]()", c) >= 0 {
             return 0.23;
         }
@@ -452,10 +461,10 @@ public abstract class ShardsUtil {
     public static func TextWidth(s: String, size: Int32, upper: Bool) -> Float {
         let t: String = upper ? StrUpper(s) : s;
         let w: Float = 0.0;
-        let n: Int32 = StrLen(t);
+        let n: Int32 = UTF8StrLen(t);
         let i: Int32 = 0;
         while i < n {
-            w += ShardsUtil.CharW(StrMid(t, i, 1));
+            w += ShardsUtil.CharW(UTF8StrMid(t, i, 1));
             i += 1;
         }
         return w * Cast<Float>(size);
@@ -1669,7 +1678,7 @@ public class ShardsPanel extends inkCustomController {
         row.tileText.SetVisible(!ok);
         if !ok {
             row.thumbHex = "";
-            let letter: String = StrUpper(StrLeft(title, 1));
+            let letter: String = UTF8StrUpper(UTF8StrLeft(title, 1));
             this.SetAt(row.tileText, letter, this.m_tileX + (this.m_tileS - this.TextW(letter, this.m_f)) * 0.5,
                        (this.m_rowH - this.m_tileS) * 0.5 + (this.m_tileS - Cast<Float>(this.m_f) * 1.15) * 0.5);
             return;
@@ -1790,6 +1799,8 @@ public class ShardsPanel extends inkCustomController {
             ch = StrMid("abcdefghijklmnopqrstuvwxyz", code - 65, 1);
         } else if code >= 48 && code <= 57 {
             ch = StrMid("0123456789", code - 48, 1);
+        } else if code >= 96 && code <= 105 {   // number pad
+            ch = StrMid("0123456789", code - 96, 1);
         } else if code == 32 {
             ch = " ";
         } else if code == 189 || code == 109 {
@@ -2393,8 +2404,8 @@ public final const func ToPocketRadioWheel(const stateContext: ref<StateContext>
 
 @wrapMethod(PopupsManager)
 private final func TrySpawnVehicleRadioPopup() -> Void {
-    let game: GameInstance = this.GetPlayerControlledObject().GetGame();
-    if ShardsBridge.Unlocked(game) && !this.m_blackboard.GetBool(GetAllBlackboardDefs().UIGameData.Popup_Radio_IsShown) {
+    let player: ref<GameObject> = this.GetPlayerControlledObject();
+    if IsDefined(player) && ShardsBridge.Unlocked(player.GetGame()) && !this.m_blackboard.GetBool(GetAllBlackboardDefs().UIGameData.Popup_Radio_IsShown) {
         this.SpawnVehicleRadioPopup();
         return;
     }

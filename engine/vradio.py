@@ -49,7 +49,9 @@ NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update Rad
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.5"
+VERSION = "1.2.6"
+LINK_KIND = {"folder": "folder on this PC", "spotify": "Spotify link", "spotify_album": "Spotify album",
+             "youtube": "YouTube", "soundcloud": "SoundCloud", "apple": "Apple Music", "deezer": "Deezer"}
 MAX_STATIONS = 6        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
@@ -770,6 +772,8 @@ class Station:
         slim = []
         for t in page:
             row = {k: t.get(k, "") for k in ("id", "title", "artist", "album", "duration", "name", "count")}
+            if t.get("name") and not t.get("title"):     # a playlist: say where it's from under its name
+                row["owner"] = LINK_KIND.get(t.get("kind", ""), "") if t.get("kind") else (t.get("owner") or "")
             row["thumb"] = self.thumbs.get(self._thumb_key(t), "")
             slim.append(row)
         self._want_thumbs(offset)
