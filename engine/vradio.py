@@ -49,7 +49,7 @@ NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update Rad
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 LINK_KIND = {"folder": "folder on this PC", "spotify": "Spotify link", "spotify_album": "Spotify album",
              "youtube": "YouTube", "soundcloud": "SoundCloud", "apple": "Apple Music", "deezer": "Deezer"}
 MAX_STATIONS = 6        # playlists that get their own radio station

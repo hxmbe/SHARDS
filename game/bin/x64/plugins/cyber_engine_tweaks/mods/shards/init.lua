@@ -180,6 +180,29 @@ local function radioExt()
     return nil
 end
 
+-- Why there's no SHARDS station in the radio list, when we can tell. RadioExt quietly loads no
+-- custom stations at all when its RED4ext part (RadioExt.dll) is missing or older than it needs.
+function VR.radioProblem()
+    if VR.clock - (VR.rxCheckAt or -10) < 2 then return VR.rxWhy end
+    VR.rxCheckAt = VR.clock
+    local why = nil
+    local mod = GetMod("radioExt")
+    if not mod then
+        why = "RadioExt isn't installed (or CET didn't load it). SHARDS plays through RadioExt: install it from Nexus, then restart the game."
+    elseif not mod.radioManager then
+        local ok, v = pcall(function() return tostring(RadioExt.GetVersion()) end)
+        if RadioExt == nil or not ok then
+            why = "RadioExt is only half installed: its RED4ext part (red4ext\\plugins\\RadioExt with RadioExt.dll) is missing, so it loads no stations. Reinstall RadioExt from Nexus (the whole zip), then restart the game."
+        else
+            why = "RadioExt's two parts don't match (RED4ext part is " .. v .. "), so it loads no stations. Reinstall the latest RadioExt from Nexus (the whole zip), then restart the game."
+        end
+    elseif not mod.radioManager:getRadioByName(VR.station) then
+        why = "RadioExt is running but didn't load the SHARDS station. Make sure the folder ...\\mods\\radioExt\\radios\\SHARDS has its metadata.json, then restart the game (RadioExt only reads stations at startup)."
+    end
+    VR.rxWhy = why
+    return why
+end
+
 -- SHARDS stations: the main one, plus one per playlist (RadioExt folders the engine names SHARDS_1, SHARDS_2...).
 local function isOurRadio(r)
     return r ~= nil and (r.name == VR.station or (type(r.path) == "string" and r.path:sub(1, 7) == "SHARDS_"))
@@ -789,6 +812,8 @@ local function debugInfo()
     pcall(function() add("CET", GetVersion()) end)
     pcall(function() add("Game", Game.GetSystemRequestsHandler():GetGameVersion()) end)
     add("RadioExt", radioExt() and "found" or "NOT FOUND")
+    pcall(function() add("RadioExt RED4ext part", RadioExt and tostring(RadioExt.GetVersion()) or "MISSING") end)
+    add("Radio problem", VR.radioProblem() or "none")
     add("SHARDS bridge (redscript)", VR.bridge() and "found" or "NOT FOUND")
     add("Native Settings", GetMod("nativeSettings") and "found" or "not installed")
     add("Engine running", VR.engineDown() and "NO" or "yes")
@@ -853,6 +878,13 @@ registerForEvent("onDraw", function()
             if ImGui.Button("Copy debug info##down") then copyDebug() end
             ImGui.SameLine()
             ImGui.TextDisabled("then paste it in a comment on the Nexus page")
+        end
+        local rxWhy = VR.radioProblem()
+        if rxWhy then
+            ImGui.TextColored(1, 0.35, 0.35, 1, "No SHARDS station in the radio list:")
+            ImGui.TextWrapped(rxWhy)
+            if ImGui.Button("Copy debug info##radio") then copyDebug() end
+            ImGui.Separator()
         end
         ImGui.Text((s.playing and "Playing: " or "Paused: ") .. tostring(s.label or "-"))
         if ImGui.Button("Open SHARDS") then VR.open() end
