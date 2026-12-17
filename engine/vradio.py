@@ -49,10 +49,28 @@ NO_GAME_NOTE = ("No sound? The game isn't playing the SHARDS station. Update Rad
                 "RadioExt.dll and fmod.dll in red4ext\\plugins) and try with other radio mods turned off.")
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "shards.log"
-VERSION = "1.2.7"
+VERSION = "1.2.8"
 LINK_KIND = {"folder": "folder on this PC", "spotify": "Spotify link", "spotify_album": "Spotify album",
              "youtube": "YouTube", "soundcloud": "SoundCloud", "apple": "Apple Music", "deezer": "Deezer"}
-MAX_STATIONS = 6        # playlists that get their own radio station
+MAX_STATIONS = 6
+
+
+def to_s16(pcm: bytes) -> bytes:
+    """32-bit float samples to 16-bit whole numbers for the encoder. Broken values (NaN, infinity)
+    become silence and anything past full scale is clipped, so one bad sample can't stop the stream."""
+    try:
+        import numpy as np
+        x = np.frombuffer(pcm[: len(pcm) // 4 * 4], dtype=np.float32)
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        return (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    except ImportError:
+        import array, math
+        a = array.array("f")
+        a.frombytes(pcm[: len(pcm) // 4 * 4])
+        out = array.array("h", (0 if not math.isfinite(v) else int(max(-1.0, min(1.0, v)) * 32767.0) for v in a))
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out.tobytes()        # playlists that get their own radio station
 NO_WINDOW = 0x08000000
 PAGE = 50
 THUMB_N = 8        # little covers on list rows (8 x 8 colours)
@@ -175,6 +193,9 @@ class Encoder:
             return
         gain = float(self.cfg["gain"])
         af = f"volume={gain:.3f},alimiter=limit=0.97" if gain != 1.0 else "anull"
+        # LAME gets plain 16-bit samples. Its float path gave up with "Cannot allocate memory" on
+        # Linux/Proton (LAME refuses non-finite samples); whole numbers can't be NaN or infinite.
+        af += ",aformat=sample_fmts=s16p"
         srv = None
         if self.mode == "socket":
             # Audio goes in over a local socket instead of stdin. Wine/Proton's pipes can make
@@ -188,9 +209,9 @@ class Encoder:
         bad = ["-bogus_test_option"] if self.mode == "pipe" and self.cfg.get("_test_break_pipe") else []
         self.proc = subprocess.Popen(
             [self.cfg["ffmpeg"], "-hide_banner", "-loglevel", "error", "-nostdin", *bad,
-             "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", src, "-af", af,
+             "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", src, "-af", af,
              "-c:a", "libmp3lame", "-b:a", self.cfg["bitrate"], "-f", "mp3", "-flush_packets", "1", "pipe:1"],
-            stdin=subprocess.PIPE if srv is None else subprocess.DEVNULL,
+            stdin=subprocess.PIPE if srv is None else subprocess.DEVNULL, bufsize=0,   # no half-sent leftovers
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
         self.started_at = time.monotonic()
         self.err_tail.clear()
@@ -246,6 +267,7 @@ class Encoder:
     def write(self, pcm: bytes):
         p = self.proc
         if p and p.poll() is None:
+            pcm = to_s16(pcm)
             try:
                 if self.mode == "socket":
                     if self.sock:
@@ -278,7 +300,7 @@ class Encoder:
 
     def _pump(self, proc: subprocess.Popen):
         while True:
-            chunk = proc.stdout.read1(8192)
+            chunk = proc.stdout.read(8192)     # unbuffered pipe: returns what has arrived
             if not chunk:
                 break
             with self.cond:
@@ -1188,6 +1210,18 @@ class Station:
 
     def _cover_hex(self, url: str, n: int) -> str:
         """Download a picture and shrink its centre square to n x n colours (hex rgb, row by row)."""
+        import urllib.request
+        bad = self.__dict__.setdefault("cover_bad", set())
+        if url in bad:                      # failed before: don't retry (and re-log) every second
+            return ""
+        out = self._cover_hex_try(url, n)
+        if not out:
+            bad.add(url)
+            if len(bad) > 2000:
+                bad.clear()
+        return out
+
+    def _cover_hex_try(self, url: str, n: int) -> str:
         import urllib.request
         if url.startswith("file:"):
             path, _, flag = url[5:].partition("|")

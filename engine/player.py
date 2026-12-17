@@ -77,7 +77,11 @@ class Muffler:
             self.tail[:] = 0.0
             return data
         x = np.frombuffer(data, dtype=np.float32).reshape(-1, CH).astype(np.float64)
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
         y = self._filter(x)
+        if not np.isfinite(y).all():          # one bad value would stick in the filter's memory: start clean
+            self.tail[:] = 0.0
+            y = x
         step = len(x) / (RATE * self.FADE_SEC)
         new = min(self.target, self.mix + step) if self.target > self.mix else max(self.target, self.mix - step)
         ramp = np.linspace(self.mix, new, len(x))[:, None]
