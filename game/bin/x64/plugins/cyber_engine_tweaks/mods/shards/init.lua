@@ -74,6 +74,7 @@ VR.cfg = {
     chatterOn = true,   -- small dip for crowd chatter
     race = 0.15,        -- during street races (the game's race music)
     combat = 0.5,       -- in combat (the game's combat music)
+    nomusic = false,    -- mute the game's own music while SHARDS plays
     unlock = true,      -- the radio (Z) works everywhere: missions, scenes, races and rides can't lock it
     popup = true,       -- show "Now playing" on screen when the song changes
     ver = 2,            -- settings version (2: softer dialogue dip, longer hold)
@@ -102,6 +103,9 @@ local SETTINGS = {
     { key = "club", name = "Clubs & bars", desc = "Over the club's own music",
       group = "world", long = "Volume inside clubs and bars that play their own music (Afterlife, Lizzie's...).",
       opts = { { 0.5, "50%" }, { 0.7, "70%" }, { 1.0, "FULL" } } },
+    { key = "nomusic", name = "Mute game music", desc = "Only your music while it plays",
+      group = "game", long = "Turns the game's own music (combat, races, missions) off while SHARDS is playing, so the two never overlap. It comes back when you pause or turn SHARDS off. Voices and sound effects stay.",
+      opts = { { true, "ON" }, { false, "OFF" } } },
     { key = "race", name = "Races", desc = "Under the race's own music",
       group = "game", long = "Street races play their own music. SHARDS fades down so the two don't clash. Mute to hear only the race music.",
       opts = { { 0.0, "MUTE" }, { 0.15, "LOW" }, { 0.35, "35%" }, { 1.0, "FULL" } } },
@@ -546,6 +550,52 @@ local function inGame()
     return true
 end
 
+-- "Mute game music": the game's own Music volume goes to 0 while SHARDS plays. The player's level is
+-- written to gamemusic.json first, so a crash or quitting mid-song can't leave their music at 0:
+-- the next start puts it back.
+VR.musicWas = nil       -- the player's Music volume while we hold it at 0
+VR.musicOffAt = -100    -- last moment muting was wanted
+VR.inSettings = false   -- the game's Settings screen is open (show and save the real level there)
+
+local function rememberMusic(v)
+    local f = io.open("gamemusic.json", "w")
+    if not f then return false end
+    f:write(json.encode({ restore = v or 0 }))
+    f:close()
+    VR.musicWas = v
+    return true
+end
+
+local function loadMusicWas()
+    local v = tonumber((readJson("gamemusic.json") or {}).restore)
+    if v and v > 0 then VR.musicWas = v end
+end
+
+local function musicVar()
+    return Game.GetSettingsSystem():GetVar("/audio/volume", "MusicVolume")
+end
+
+function VR.restoreGameMusic()
+    if not VR.musicWas then return end
+    local var = musicVar()
+    if var:GetValue() == 0 then var:SetValue(math.floor(VR.musicWas)) end
+    if var:GetValue() ~= 0 then rememberMusic(nil) end   -- only forget it once it's really back
+end
+
+function VR.updateGameMusic()
+    local s = VR.state or {}
+    local want = VR.cfg.nomusic and VR.cfg.volume > 0 and s.playing == true and not VR.engineDown()
+        and VR.ourStationActive() and inGame()
+    if want then VR.musicOffAt = VR.clock end
+    if VR.cfg.nomusic and not VR.inSettings and VR.clock - VR.musicOffAt < 1.5 and inGame() then   -- short gaps don't count
+        local var = musicVar()
+        local v = var:GetValue()
+        if v > 0 and rememberMusic(v) then var:SetValue(0) end
+    else
+        VR.restoreGameMusic()
+    end
+end
+
 -- The level SHARDS should sit at right now (before smoothing), and a short reason for the overlay.
 local function duckTarget()
     local c = VR.cfg
@@ -561,9 +611,10 @@ local function duckTarget()
     if ask(function() return b:InScene() end) == true and c.scene < lvl then lvl, why = c.scene, "scene" end
     -- The game's own music: races and combat. SHARDS steps back under it.
     if c.race < 1 and ask(function() return b:InRace() end) == true then VR.raceUntil = VR.clock + 2.0 end
-    if VR.clock < VR.raceUntil and c.race < lvl then lvl, why = c.race, "race" end
+    local muted = VR.musicWas ~= nil        -- "Mute game music": nothing to step back for
+    if not muted and VR.clock < VR.raceUntil and c.race < lvl then lvl, why = c.race, "race" end
     if c.combat < 1 and ask(function() return b:InCombat() end) == true then VR.combatUntil = VR.clock + 4.0 end
-    if VR.clock < VR.combatUntil and c.combat < lvl then lvl, why = c.combat, "combat" end
+    if not muted and VR.clock < VR.combatUntil and c.combat < lvl then lvl, why = c.combat, "combat" end
     local talk = tonumber(ask(function() return b:TalkLevel() end)) or 0
 
     -- phone call: sticky for a few seconds so it doesn't flicker between lines
@@ -655,6 +706,9 @@ end
 registerForEvent("onInit", function()
     VR.epoch = os.time()
     loadSettings()
+    loadMusicWas()
+    pcall(function() Observe("SettingsMainGameController", "OnInitialize", function() VR.inSettings = true; pcall(VR.restoreGameMusic) end) end)
+    pcall(function() Observe("SettingsMainGameController", "OnUninitialize", function() VR.inSettings = false; VR.musicOffAt = -100 end) end)
 
     -- The radio key: if the game has the Radioport blocked, the key does nothing in vanilla, so here
     -- it turns our "headphones" off. Otherwise just re-read what the player ended up with.
@@ -881,6 +935,7 @@ end
 
 -- ------------------------------------------------------------------ CET overlay window
 VR.overlay = false
+registerForEvent("onShutdown", function() pcall(VR.restoreGameMusic) end)
 registerForEvent("onOverlayOpen", function() VR.overlay = true end)
 registerForEvent("onOverlayClose", function() VR.overlay = false end)
 
@@ -1034,6 +1089,7 @@ registerForEvent("onUpdate", function(dt)
     patchMenuHandling()
     pcall(updateMuffle)
     pcall(keepAlive)
+    pcall(VR.updateGameMusic)
     local ok, lvl, why = pcall(duckTarget)
     if ok then VR.target, VR.why = lvl, why end
     if not VR.popupOpen and VR.ourStationActive() then VR.lastActive = VR.clock end

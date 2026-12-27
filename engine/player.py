@@ -21,6 +21,7 @@ from pathlib import Path
 RATE, CH, BPS = 48000, 2, 4           # float32 stereo 48 kHz
 FRAME_BYTES = CH * BPS
 CHUNK_SEC = 0.04                      # the audio clock hands over 40 ms at a time
+LINK_TRIES = 4                        # how many YouTube links to try per song when they get refused
 READY_MAX_AGE = 45 * 60               # YouTube stream links expire after a few hours; stay well inside that
 NO_WINDOW = 0x08000000
 LOW = 0x00004000                      # BELOW_NORMAL_PRIORITY_CLASS: helpers that are never in a hurry
@@ -172,8 +173,40 @@ class Resolver:
         except Exception as e:
             self.log.warning("resolve failed for %s - %s: %s", track.get("artist"), track.get("title"), e)
         if info:
-            return {"url": info["url"], "headers": info.get("http_headers") or {}}
+            return self._working_link(info)
         return self._soundcloud(track)
+
+    @staticmethod
+    def _refused(src: dict) -> bool:
+        """True if YouTube says no (403) to this link. Any other trouble is left to the download itself."""
+        import urllib.error
+        import urllib.request
+        try:
+            req = urllib.request.Request(src["url"], headers={**src["headers"], "Range": "bytes=0-1"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                r.read(2)
+            return False
+        except urllib.error.HTTPError as e:
+            return e.code == 403
+        except Exception:
+            return False
+
+    def _working_link(self, info: dict) -> dict:
+        """YouTube hands out links that are refused from the start, at random (since Dec 2026). A refused
+        link stays refused, but a new one usually works: test it here, before the song is due."""
+        src = {"url": info["url"], "headers": info.get("http_headers") or {}}
+        for _ in range(LINK_TRIES - 1):
+            if not info.get("id") or not self._refused(src):
+                break
+            self.log.info("YouTube gave a dead link for %s, asking for another", info.get("title") or info["id"])
+            try:
+                with self._ydl() as ydl:
+                    new = ydl.extract_info(f"https://www.youtube.com/watch?v={info['id']}", download=False)
+                src = {"url": new["url"], "headers": new.get("http_headers") or {}}
+            except Exception as e:
+                self.log.info("couldn't get another link: %s", e)
+                break
+        return src
 
     def _remember(self, song_id: str, where: str):
         with self.lock:

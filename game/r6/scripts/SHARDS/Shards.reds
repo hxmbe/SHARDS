@@ -425,7 +425,7 @@ public abstract class ShardsUtil {
         let n: Int32 = UTF8StrLen(t);
         let i: Int32 = 0;
         while i < n {
-            used += ShardsUtil.CharW(UTF8StrMid(t, i, 1)) * Cast<Float>(size);
+            used += ShardsUtil.CharW(UTF8StrMid(t, i, 1)) * Cast<Float>(size) * 1.14;
             if used > room {
                 break;
             }
@@ -473,7 +473,7 @@ public abstract class ShardsUtil {
             w += ShardsUtil.CharW(UTF8StrMid(t, i, 1));
             i += 1;
         }
-        return w * Cast<Float>(size);
+        return w * Cast<Float>(size) * 1.14;   // the game draws the font about 11% wider than its size says
     }
 
     public static func IconPlay() -> array<String> {
@@ -1065,6 +1065,11 @@ public class ShardsPanel extends inkCustomController {
         let x: Float = pad + fs * 2.2;
         let tabNames: array<String> = ["Liked Songs", "Playlists", "Search", "Saved", "Settings"];
         let tf: Int32 = Cast<Int32>(f * 0.86);
+        let free: Float = inner - fs * 2.2 - this.TextW("[D]", this.m_fs);
+        for tabName in tabNames {
+            free -= this.TextW(tabName, tf);
+        }
+        let gap: Float = MinF(f * 1.1, free / Cast<Float>(ArraySize(tabNames)));
         for name in tabNames {
             let t: ref<inkText> = ShardsUtil.Text(this.m_root, tf, n"MainColors.Red", 0.55);
             let tw: Float = this.TextW(name, tf);
@@ -1073,7 +1078,7 @@ public class ShardsPanel extends inkCustomController {
             ArrayPush(this.m_tabs, t);
             ArrayPush(this.m_tabX, x);
             ArrayPush(this.m_tabW, tw);
-            x += tw + f * 1.1;
+            x += tw + gap;
         }
         let keyD: ref<inkText> = ShardsUtil.Text(this.m_root, this.m_fs, n"MainColors.Blue", 0.8);
         ShardsUtil.Place(keyD, x, y + f * 0.12, fs * 2.0, fs * 1.25);
@@ -1638,7 +1643,7 @@ public class ShardsPanel extends inkCustomController {
                 row.playing = songs && StrLen(b.nowTitle) > 0 && Equals(title, b.nowTitle) && Equals(artist, b.nowArtist);
                 let textW: Float = (songs && StrLen(album) > 0) || settings ? this.m_rowTextW : this.m_rowWideW;
                 // settings: the choice sits centred in a fixed column on the right  ("<   QUIET   >")
-                let colW: Float = ShardsUtil.TextWidth("<   NO DIP   >", this.m_fs, false) * 1.15;
+                let colW: Float = ShardsUtil.TextWidth("<   NO DIP   >", this.m_fs, false) * 1.02;
                 if settings {
                     textW = (this.m_w - f * 1.1) - f * 0.5 - colW - f * 0.6 - this.m_rowTextX;
                 }
