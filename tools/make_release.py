@@ -2,8 +2,7 @@
 
     python make_release.py [version]
 
-Takes the bundled engine from dist\\ and the game-side scripts from the installed game, so what
-ships is exactly what was tested.
+Takes the bundled engine from dist\\ and the game-side scripts from the SHARDS-source repo.
 """
 import shutil, sys, zipfile
 from pathlib import Path
@@ -54,6 +53,8 @@ shutil.copy2(Path(sys.base_prefix) / "LICENSE.txt", lic / "python-LICENSE.txt")
 shutil.copy2(Path(r"C:\Program Files\Git\mingw64\share\licenses\gcc-libs\COPYING3"), lic / "ffmpeg-GPLv3.txt")
 
 # 2) game-side scripts
+# From the SHARDS-source repo, so a release can be built while the game is open (or not modded yet).
+GAME = ROOT.parent / "SHARDS-source" / "game"
 files = {
     GAME / "r6/scripts/SHARDS/Shards.reds": STAGE / "r6/scripts/SHARDS/Shards.reds",
     GAME / CET / "shards/init.lua": STAGE / CET / "shards/init.lua",

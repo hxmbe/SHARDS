@@ -12,11 +12,16 @@
 // Data comes from the SHARDS helper through the SHARDS CET script, which fills ShardsBridge and
 // listens to ShardsBridge.Send(). Nothing here touches the pause menu or other menus.
 
+// Everything below needs Codeware. When it isn't loaded (missing, or not updated yet after a game
+// patch) SHARDS turns itself off instead of failing to compile, which would take every other
+// redscript mod down with it.
+@if(ModuleExists("Codeware.UI"))
 import Codeware.UI.*
 
 // ------------------------------------------------------------------------------------------------
 // Bridge between this screen and the CET side (lives for the whole game session).
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 public class ShardsBridge extends ScriptableSystem {
     public let nowTitle: String;
     public let nowArtist: String;
@@ -363,6 +368,7 @@ public class ShardsBridge extends ScriptableSystem {
 // ------------------------------------------------------------------------------------------------
 // Small helpers
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 public abstract class ShardsUtil {
     public static func Font() -> String {
         return "base\\gameplay\\gui\\fonts\\raj\\raj.inkfontfamily";
@@ -621,6 +627,7 @@ public abstract class ShardsUtil {
 // ------------------------------------------------------------------------------------------------
 // One list row (two lines: title over artist, length on the right; animated bars on the playing song)
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 public class ShardsRow {
     public let root: ref<inkCanvas>;
     public let bg: ref<inkRectangle>;
@@ -640,6 +647,7 @@ public class ShardsRow {
 }
 
 // One transport button (Shuffle / Prev / Play / Next / Repeat)
+@if(ModuleExists("Codeware.UI"))
 public class ShardsButton {
     public let bg: ref<inkRectangle>;
     public let key: ref<inkText>;
@@ -654,6 +662,7 @@ public class ShardsButton {
 // ------------------------------------------------------------------------------------------------
 // The SHARDS screen
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 public class ShardsPanel extends inkCustomController {
     private let m_root: ref<inkCanvas>;
     private let m_owner: wref<inkGameController>;
@@ -1398,7 +1407,7 @@ public class ShardsPanel extends inkCustomController {
             let r: Float = Cast<Float>(ShardsUtil.HexByte(b.artHex, o)) / 255.0;
             let g: Float = Cast<Float>(ShardsUtil.HexByte(b.artHex, o + 2)) / 255.0;
             let bl: Float = Cast<Float>(ShardsUtil.HexByte(b.artHex, o + 4)) / 255.0;
-            this.m_px[i].SetTintColor(new HDRColor(r, g, bl, 1.0));
+            this.m_px[i].SetTintColor(HDRColor(r, g, bl, 1.0));
             i += 1;
         }
     }
@@ -1693,7 +1702,7 @@ public class ShardsPanel extends inkCustomController {
             let r: Float = Cast<Float>(ShardsUtil.HexByte(hex, o)) / 255.0;
             let g: Float = Cast<Float>(ShardsUtil.HexByte(hex, o + 2)) / 255.0;
             let bl: Float = Cast<Float>(ShardsUtil.HexByte(hex, o + 4)) / 255.0;
-            row.px[i].SetTintColor(new HDRColor(r, g, bl, 1.0));
+            row.px[i].SetTintColor(HDRColor(r, g, bl, 1.0));
             i += 1;
         }
     }
@@ -1960,27 +1969,35 @@ public class ShardsPanel extends inkCustomController {
 // ------------------------------------------------------------------------------------------------
 // Hooking SHARDS into the radio list popup (Radioport and car radio)
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shards: ref<ShardsPanel>;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsOn: Bool;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsArea: wref<inkCompoundWidget>;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsHidden: array<wref<inkWidget>>;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsHeader: wref<inkText>;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsHeaderText: String;
 
+@if(ModuleExists("Codeware.UI"))
 @addField(VehicleRadioPopupGameController)
 private let m_shardsTag: wref<inkText>;
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(VehicleRadioPopupGameController)
 protected cb func OnPlayerAttach(playerPuppet: ref<GameObject>) -> Bool {
     let result: Bool = wrappedMethod(playerPuppet);
@@ -1999,6 +2016,7 @@ protected cb func OnPlayerAttach(playerPuppet: ref<GameObject>) -> Bool {
     return result;
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(VehicleRadioPopupGameController)
 protected cb func OnShowAnimFinished(proxy: ref<inkAnimProxy>) -> Bool {
     let result: Bool = wrappedMethod(proxy);
@@ -2018,6 +2036,7 @@ protected cb func OnShowAnimFinished(proxy: ref<inkAnimProxy>) -> Bool {
     return result;
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(VehicleRadioPopupGameController)
 protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsumer) -> Bool {
     if IsDefined(this.m_shards) {
@@ -2047,6 +2066,7 @@ protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsu
     return wrappedMethod(action, consumer);
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(VehicleRadioPopupGameController)
 protected func OnClose() {
     if IsDefined(this.m_shards) {
@@ -2055,6 +2075,7 @@ protected func OnClose() {
     wrappedMethod();
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsSetup() {
     let bridge: ref<ShardsBridge> = ShardsBridge.Get(this.m_player.GetGame());
@@ -2133,6 +2154,7 @@ private func ShardsSetup() {
     }
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsReveal() {
     for hw in this.m_shardsHidden {
@@ -2140,6 +2162,7 @@ private func ShardsReveal() {
     }
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsMeasure() -> Vector3 {
     let area: wref<inkCompoundWidget> = this.m_shardsArea;
@@ -2189,6 +2212,7 @@ private func ShardsMeasure() -> Vector3 {
 }
 
 // Size the screen to exactly the space of what it replaces.
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsFit() {
     let m: Vector3 = this.ShardsMeasure();
@@ -2197,6 +2221,7 @@ private func ShardsFit() {
     this.m_shards.Shown();
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsUpdateHeader() {
     // Remember the game's own title (it may be filled in after setup), unless it's already our text.
@@ -2218,11 +2243,13 @@ private func ShardsUpdateHeader() {
     }
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsSwitch(on: Bool) {
     this.ShardsSwitchEx(on, true);
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(VehicleRadioPopupGameController)
 private func ShardsSwitchEx(on: Bool, sound: Bool) {
     if !IsDefined(this.m_shards) || Equals(on, this.m_shardsOn) {
@@ -2257,6 +2284,7 @@ private func ShardsSwitchEx(on: Bool, sound: Bool) {
 // ------------------------------------------------------------------------------------------------
 // While typing a SHARDS search, letters must not open the map (M), journal (J), inventory (I)...
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(gameuiInGameMenuGameController)
 protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsumer) -> Bool {
     let player: ref<GameObject> = this.GetPlayerControlledObject();
@@ -2280,6 +2308,7 @@ protected cb func OnAction(action: ListenerAction, consumer: ListenerActionConsu
 // off, holding the key still opens SHARDS. If the game opens the radio by itself, nothing changes.
 // A tap (under 0.2 s) stays the game's own on/off toggle.
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 public class ShardsRadioKey extends IScriptable {
     public let popups: wref<PopupsManager>;
     public let game: GameInstance;
@@ -2323,6 +2352,7 @@ public class ShardsRadioKey extends IScriptable {
     }
 }
 
+@if(ModuleExists("Codeware.UI"))
 public class ShardsRadioHoldCheck extends DelayCallback {
     public let key: wref<ShardsRadioKey>;
     public let id: Int32;
@@ -2334,9 +2364,11 @@ public class ShardsRadioHoldCheck extends DelayCallback {
     }
 }
 
+@if(ModuleExists("Codeware.UI"))
 @addField(PopupsManager)
 let shardsKey: ref<ShardsRadioKey>;
 
+@if(ModuleExists("Codeware.UI"))
 @addMethod(PopupsManager)
 public func ShardsOpenRadio() -> Bool {
     if this.m_blackboard.GetBool(GetAllBlackboardDefs().UIGameData.Popup_Radio_IsShown) {
@@ -2349,6 +2381,7 @@ public func ShardsOpenRadio() -> Bool {
     return true;
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(PopupsManager)
 protected cb func OnPlayerAttach(playerPuppet: ref<GameObject>) -> Bool {
     let r: Bool = wrappedMethod(playerPuppet);
@@ -2364,6 +2397,7 @@ protected cb func OnPlayerAttach(playerPuppet: ref<GameObject>) -> Bool {
     return r;
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(PopupsManager)
 protected cb func OnPlayerDetach(playerPuppet: ref<GameObject>) -> Bool {
     if IsDefined(this.shardsKey) {
@@ -2377,6 +2411,7 @@ protected cb func OnPlayerDetach(playerPuppet: ref<GameObject>) -> Bool {
 // Radio works everywhere: the game's own Radioport and car radio stop being locked by missions,
 // scenes and rides (the red Z). Turn off in Settings > Mods > SHARDS to get the vanilla locks back.
 // ------------------------------------------------------------------------------------------------
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(PocketRadio)
 public final func IsRestricted() -> Bool {
     if IsDefined(this.m_player) && ShardsBridge.Unlocked(this.m_player.GetGame()) {
@@ -2385,6 +2420,7 @@ public final func IsRestricted() -> Bool {
     return wrappedMethod();
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(HotkeyConsumableWidgetController)
 private final func IsRadioEnabled() -> Bool {
     if wrappedMethod() {
@@ -2394,6 +2430,7 @@ private final func IsRadioEnabled() -> Bool {
     return IsDefined(player) && ShardsBridge.Unlocked(player.GetGame()) && !this.m_IsPoliceVehicle;
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(QuickSlotsDisabledDecisions)
 public final const func ToPocketRadioWheel(const stateContext: ref<StateContext>, const scriptInterface: ref<StateGameScriptInterface>) -> Bool {
     if wrappedMethod(stateContext, scriptInterface) {
@@ -2402,6 +2439,7 @@ public final const func ToPocketRadioWheel(const stateContext: ref<StateContext>
     return scriptInterface.IsActionJustHeld(n"PocketRadio") && ShardsBridge.Unlocked(scriptInterface.executionOwner.GetGame());
 }
 
+@if(ModuleExists("Codeware.UI"))
 @wrapMethod(PopupsManager)
 private final func TrySpawnVehicleRadioPopup() -> Void {
     let player: ref<GameObject> = this.GetPlayerControlledObject();

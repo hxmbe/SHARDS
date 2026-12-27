@@ -203,6 +203,25 @@ function VR.radioProblem()
     return why
 end
 
+-- Why the SHARDS tab isn't on the radio screen, when we can tell. The screen is redscript and needs
+-- Codeware; without it SHARDS switches that part off (after a game patch Codeware or RED4ext is
+-- often the one that hasn't been updated yet). Only checked in a loaded save: menus have no bridge.
+function VR.screenProblem()
+    if VR.clock - (VR.scCheckAt or -10) < 2 then return VR.scWhy end
+    VR.scCheckAt = VR.clock
+    local why = nil
+    local ok, player = pcall(function() return Game.GetPlayer() end)
+    if ok and player and not VR.bridge() then
+        if Codeware == nil then
+            why = "Codeware isn't loaded. Update RED4ext and Codeware to the versions made for your game version, then restart the game."
+        else
+            why = "The SHARDS script (r6\\scripts\\SHARDS\\Shards.reds) isn't loaded. Update redscript, make sure that file is there, then restart the game. Details are in r6\\logs\\redscript_rCURRENT.log."
+        end
+    end
+    VR.scWhy = why
+    return why
+end
+
 -- SHARDS stations: the main one, plus one per playlist (RadioExt folders the engine names SHARDS_1, SHARDS_2...).
 local function isOurRadio(r)
     return r ~= nil and (r.name == VR.station or (type(r.path) == "string" and r.path:sub(1, 7) == "SHARDS_"))
@@ -815,6 +834,7 @@ local function debugInfo()
     pcall(function() add("RadioExt RED4ext part", RadioExt and tostring(RadioExt.GetVersion()) or "MISSING") end)
     add("Radio problem", VR.radioProblem() or "none")
     add("SHARDS bridge (redscript)", VR.bridge() and "found" or "NOT FOUND")
+    add("Codeware", Codeware ~= nil and "found" or "NOT FOUND")
     add("Native Settings", GetMod("nativeSettings") and "found" or "not installed")
     add("Engine running", VR.engineDown() and "NO" or "yes")
     add("Seconds since engine update", string.format("%.0f", VR.clock - VR.stateAt))
@@ -884,6 +904,13 @@ registerForEvent("onDraw", function()
             ImGui.TextColored(1, 0.35, 0.35, 1, "No SHARDS station in the radio list:")
             ImGui.TextWrapped(rxWhy)
             if ImGui.Button("Copy debug info##radio") then copyDebug() end
+            ImGui.Separator()
+        end
+        local scWhy = VR.screenProblem()
+        if scWhy then
+            ImGui.TextColored(1, 0.35, 0.35, 1, "No SHARDS tab on the radio screen:")
+            ImGui.TextWrapped(scWhy)
+            if ImGui.Button("Copy debug info##screen") then copyDebug() end
             ImGui.Separator()
         end
         ImGui.Text((s.playing and "Playing: " or "Paused: ") .. tostring(s.label or "-"))
