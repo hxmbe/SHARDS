@@ -178,23 +178,38 @@ class Resolver:
 
     @staticmethod
     def _refused(src: dict) -> bool:
-        """True if YouTube says no (403) to this link. Any other trouble is left to the download itself."""
+        """True if YouTube says no (403) to this link. Any other trouble is left to the download itself.
+        Checks the END of the song: bad links often play the first 1 MB (about a minute), then get refused."""
         import urllib.error
         import urllib.request
-        try:
-            req = urllib.request.Request(src["url"], headers={**src["headers"], "Range": "bytes=0-1"})
+
+        def total_after(first: int) -> int:
+            """Ask for 2 bytes; returns the full size if the server says."""
+            req = urllib.request.Request(src["url"], headers={**src["headers"], "Range": f"bytes={first}-{first + 1}"})
             with urllib.request.urlopen(req, timeout=6) as r:
                 r.read(2)
+                size = (r.headers.get("Content-Range") or "").rsplit("/", 1)[-1]
+            return int(size) if size.isdigit() else 0
+
+        try:
+            size = src.get("size") or total_after(0)
+            if size > 2:
+                total_after(size - 2)
             return False
         except urllib.error.HTTPError as e:
             return e.code == 403
         except Exception:
             return False
 
+    @staticmethod
+    def _source(info: dict) -> dict:
+        return {"url": info["url"], "headers": info.get("http_headers") or {}, "size": info.get("filesize") or 0}
+
     def _working_link(self, info: dict) -> dict:
-        """YouTube hands out links that are refused from the start, at random (since Dec 2026). A refused
-        link stays refused, but a new one usually works: test it here, before the song is due."""
-        src = {"url": info["url"], "headers": info.get("http_headers") or {}}
+        """YouTube hands out links at random that are refused, from the start or after about a minute
+        (since Dec 2026). A refused link stays refused, but one from a new session (a new _ydl) usually
+        works: test it here, before the song is due."""
+        src = self._source(info)
         for _ in range(LINK_TRIES - 1):
             if not info.get("id") or not self._refused(src):
                 break
@@ -202,7 +217,7 @@ class Resolver:
             try:
                 with self._ydl() as ydl:
                     new = ydl.extract_info(f"https://www.youtube.com/watch?v={info['id']}", download=False)
-                src = {"url": new["url"], "headers": new.get("http_headers") or {}}
+                src = self._source(new)
             except Exception as e:
                 self.log.info("couldn't get another link: %s", e)
                 break
